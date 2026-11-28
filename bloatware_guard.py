@@ -403,6 +403,23 @@ def load_config(path: Path) -> dict:
 
     # utf-8-sig tolerates a BOM (Notepad saves UTF-8 with BOM by default)
     config = json.loads(path.read_text(encoding="utf-8-sig"))
+    # Shape guards: fail loud on a wrong-shaped config instead of limping
+    # on with it. A list/str/int root would crash `.get` with AttributeError
+    # mid-scan; a string Blacklist/Whitelist makes is_target_package iterate
+    # one character at a time, so single-character needles mass-match and
+    # mass-REMOVE unrelated packages; a non-dict Prevention crashes
+    # `prev.get(...)` downstream. C# deserializes into typed List<string>/
+    # Dictionary properties and dies loudly on the same inputs — parity.
+    if not isinstance(config, dict):
+        raise ValueError(
+            f"config root must be a JSON object, got {type(config).__name__}")
+    for key in ("Blacklist", "Whitelist"):
+        if key in config and not isinstance(config[key], list):
+            raise ValueError(
+                f"config '{key}' must be a JSON array, got {type(config[key]).__name__}")
+    if "Prevention" in config and not isinstance(config["Prevention"], dict):
+        raise ValueError(
+            f"config 'Prevention' must be a JSON object, got {type(config['Prevention']).__name__}")
     # A non-string or empty Blacklist/Whitelist element is not just dead
     # weight — `w.lower()` mid-scan crashes every service cycle with a
     # generic "Scan error", leaving the service running but removing
@@ -5780,6 +5797,22 @@ def run_self_test() -> int:
             assert created["Blacklist"], "default blacklist empty"
             reloaded = load_config(path)
             assert reloaded["Blacklist"] == created["Blacklist"], "round-trip mismatch"
+            # Wrong-shaped configs must raise ValueError (loud exit 2 in
+            # main) rather than be silently limped through
+            bad_shapes = {
+                "root list": '[]',
+                "root string": '"hello"',
+                "Blacklist string": '{"Blacklist": "Microsoft.Xbox"}',
+                "Prevention list": '{"Prevention": []}',
+            }
+            for label, body in bad_shapes.items():
+                path.write_text(body, encoding="utf-8")
+                try:
+                    load_config(path)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"load_config accepted bad shape: {label}")
 
     def t_matching():
         bl = ["Microsoft.Xbox", "McAfee"]
