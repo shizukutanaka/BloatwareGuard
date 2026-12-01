@@ -420,6 +420,20 @@ def load_config(path: Path) -> dict:
     if "Prevention" in config and not isinstance(config["Prevention"], dict):
         raise ValueError(
             f"config 'Prevention' must be a JSON object, got {type(config['Prevention']).__name__}")
+    # Boolean scalar guards: JSON strings/numbers are truthy in Python, so a
+    # hand-edited `"DryRun": "false"` would silently ENABLE the very removal
+    # it reads as disabling. C# deserializes into typed bool properties and
+    # dies loudly on the same inputs — parity. Note isinstance(v, bool) is
+    # exact here because Python bool is a subclass of int, not vice versa.
+    if "DryRun" in config and not isinstance(config["DryRun"], bool):
+        raise ValueError(
+            f"config 'DryRun' must be a JSON boolean, got {type(config['DryRun']).__name__}")
+    prevention = config.get("Prevention")
+    if isinstance(prevention, dict):
+        for key, value in prevention.items():
+            if not isinstance(value, bool):
+                raise ValueError(
+                    f"config 'Prevention.{key}' must be a JSON boolean, got {type(value).__name__}")
     # A non-string or empty Blacklist/Whitelist element is not just dead
     # weight — `w.lower()` mid-scan crashes every service cycle with a
     # generic "Scan error", leaving the service running but removing
@@ -5804,6 +5818,9 @@ def run_self_test() -> int:
                 "root string": '"hello"',
                 "Blacklist string": '{"Blacklist": "Microsoft.Xbox"}',
                 "Prevention list": '{"Prevention": []}',
+                "DryRun string": '{"DryRun": "false"}',
+                "Prevention value string": '{"Prevention": {"RemoveAppxPackages": "false"}}',
+                "Prevention value number": '{"Prevention": {"RemoveAppxPackages": 0}}',
             }
             for label, body in bad_shapes.items():
                 path.write_text(body, encoding="utf-8")
