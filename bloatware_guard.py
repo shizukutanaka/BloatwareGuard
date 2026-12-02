@@ -667,6 +667,9 @@ def run_restore(config: dict, logger: logging.Logger) -> int:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
+        if not isinstance(entry, dict):
+            logger.warning(f"Ledger entry with non-object JSON skipped: {entry!r}")
+            continue
         name = entry.get("name", "")
         if entry.get("kind") == "appx" and name:
             # Interpolated into a PowerShell string — reject anything outside
@@ -6316,6 +6319,43 @@ def run_self_test() -> int:
             f"demoted/disabled services in Program.cs with no backup: {miss_scs}"
 
     check("T12: HKLM write-path backup coverage", t_backup_path_coverage)
+
+    def t_restore_non_dict_entries():
+        with tempfile.TemporaryDirectory() as td:
+            valid_name = "Microsoft.XboxGamingOverlay"
+            ledger = Path(td) / "removed-packages.jsonl"
+            ledger.write_text("\n".join([
+                "[]",
+                '"not an object"',
+                "123",
+                "null",
+                json.dumps({"kind": "appx", "name": valid_name}),
+            ]) + "\n", encoding="utf-8")
+            messages = []
+
+            class RestoreLogger:
+                def info(self, msg):
+                    messages.append(("info", msg))
+
+                def warning(self, msg):
+                    messages.append(("warning", msg))
+
+            orig = globals()["_reregister_appx"]
+            calls = []
+            globals()["_reregister_appx"] = lambda name: calls.append(name) or 0
+            try:
+                rc = run_restore({"BackupDirectory": td}, RestoreLogger())
+            finally:
+                globals()["_reregister_appx"] = orig
+            assert rc == 0
+            assert calls == [valid_name], \
+                f"restore did not reach valid entry: {calls}"
+            warnings = [m for level, m in messages if level == "warning"]
+            assert len(warnings) == 4 and all(
+                "non-object JSON" in m for m in warnings), \
+                f"expected 4 non-object warnings: {warnings}"
+
+    check("T13: Restore skips non-dict ledger entries", t_restore_non_dict_entries)
 
     print()
     passed = 0
