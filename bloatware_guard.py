@@ -556,8 +556,14 @@ def _enum_blacklisted_packages(blacklist: List[str], whitelist: List[str]) -> Li
     try:
         data = json.loads(stdout)
         if isinstance(data, dict):
-            data = [data]
-        for pkg in data:
+            rows = [data]
+        elif isinstance(data, list):
+            rows = data
+        else:
+            rows = []
+        for pkg in rows:
+            if not isinstance(pkg, dict):
+                continue
             family = pkg.get("PackageFamilyName", "")
             name = pkg.get("Name", "")
             install_path = pkg.get("InstallPath", "")  # None for SystemApps
@@ -590,8 +596,14 @@ def get_blacklisted_provisioned(blacklist: List[str], whitelist: List[str]) -> L
     try:
         data = json.loads(stdout)
         if isinstance(data, dict):
-            data = [data]
-        for pkg in data:
+            rows = [data]
+        elif isinstance(data, list):
+            rows = data
+        else:
+            rows = []
+        for pkg in rows:
+            if not isinstance(pkg, dict):
+                continue
             display = pkg.get("DisplayName", "")
             package_name = pkg.get("PackageName", "")
             if package_name and is_target_package(display, blacklist, whitelist):
@@ -5151,10 +5163,18 @@ def disable_oem_scheduled_tasks(logger: logging.Logger):
     try:
         data = json.loads(stdout)
         if isinstance(data, dict):
-            data = [data]
+            rows = [data]
+        elif isinstance(data, list):
+            rows = data
+        else:
+            rows = []
 
         skipped = 0
-        for task in data:
+        row_count = 0
+        for task in rows:
+            if not isinstance(task, dict):
+                continue
+            row_count += 1
             name = task.get("TaskName", "")
             path = task.get("TaskPath", "\\")
             if not name:
@@ -5171,7 +5191,7 @@ def disable_oem_scheduled_tasks(logger: logging.Logger):
             else:
                 logger.warning(f"Failed to disable task: {full_path} ({out})")
 
-        logger.info(f"Processed {len(data) - skipped} OEM scheduled tasks "
+        logger.info(f"Processed {row_count - skipped} OEM scheduled tasks "
                     f"({skipped} protected skipped)")
     except (json.JSONDecodeError, TypeError) as e:
         logger.warning(f"Scheduled task scan error: {e}")
@@ -6356,6 +6376,79 @@ def run_self_test() -> int:
                 f"expected 4 non-object warnings: {warnings}"
 
     check("T13: Restore skips non-dict ledger entries", t_restore_non_dict_entries)
+
+    def t_powershell_json_element_guards():
+        valid_appx = {
+            "PackageFamilyName": "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe",
+            "Name": "Microsoft.XboxGamingOverlay",
+            "InstallPath": "C:\\Program Files\\WindowsApps\\xbox",
+            "PackageFullName": "Microsoft.XboxGamingOverlay_1.0_x64__8wekyb3d8bbwe",
+        }
+        valid_prov = {
+            "DisplayName": "Microsoft.XboxGamingOverlay",
+            "PackageName": "Microsoft.XboxGamingOverlay_1.0_x64__8wekyb3d8bbwe",
+        }
+        valid_task = {"TaskName": "OEMBloatware", "TaskPath": "\\OEM\\", "State": "Ready"}
+        payloads = {
+            "Get-AppxPackage": json.dumps([None, "oops", valid_appx]),
+            "Get-AppxProvisionedPackage": json.dumps([None, "oops", valid_prov]),
+            "Get-ScheduledTask": json.dumps([None, "oops", valid_task]),
+        }
+
+        class TaskLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+        orig_ps = run_powershell
+        orig_cmd = run_cmd
+        schtask_calls = []
+
+        def fake_ps(cmd, timeout=60):
+            for key, payload in payloads.items():
+                if key in cmd:
+                    return payload, "", 0
+            raise AssertionError(f"unexpected PowerShell command: {cmd}")
+
+        def fake_run_cmd(args, timeout=30):
+            schtask_calls.append(args)
+            return "", 0
+
+        globals()["run_powershell"] = fake_ps
+        globals()["run_cmd"] = fake_run_cmd
+        try:
+            pkgs = _enum_blacklisted_packages(["Xbox"], [])
+            assert len(pkgs) == 1 and pkgs[0][0] == valid_appx["PackageFamilyName"], \
+                f"appx rows not guarded: {pkgs}"
+            prov = get_blacklisted_provisioned(["Xbox"], [])
+            assert prov == [(valid_prov["DisplayName"], valid_prov["PackageName"])], \
+                f"provisioned rows not guarded: {prov}"
+            task_logger = TaskLogger()
+            disable_oem_scheduled_tasks(task_logger)
+            assert schtask_calls == [[
+                "schtasks", "/Change", "/TN", "\\OEM\\OEMBloatware", "/DISABLE"
+            ]], f"scheduled task rows not guarded: {schtask_calls}"
+            infos = [m for level, m in task_logger.messages if level == "info"]
+            assert any("Processed 1 OEM scheduled tasks" in m for m in infos), \
+                f"processed count drifted: {infos}"
+
+            payloads = {key: json.dumps("oops") for key in payloads}
+            schtask_calls.clear()
+            assert _enum_blacklisted_packages(["Xbox"], []) == []
+            assert get_blacklisted_provisioned(["Xbox"], []) == []
+            disable_oem_scheduled_tasks(TaskLogger())
+            assert not schtask_calls, \
+                f"scalar task JSON reached schtasks: {schtask_calls}"
+        finally:
+            globals()["run_powershell"] = orig_ps
+            globals()["run_cmd"] = orig_cmd
+
+    check("T14: PowerShell JSON element guards", t_powershell_json_element_guards)
 
     print()
     passed = 0
