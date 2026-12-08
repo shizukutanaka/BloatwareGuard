@@ -29,6 +29,7 @@ import ctypes
 import argparse
 import logging
 import logging.handlers
+import math
 import tempfile
 import shutil
 from pathlib import Path
@@ -5639,14 +5640,25 @@ def run_scan(config: dict, logger: logging.Logger, dry_run: bool = False) -> int
 
 # ─── Service Mode ────────────────────────────────────────────────────────────
 
+def _scan_interval_value(value) -> int:
+    """Coerce a JSON numeric scan interval without silent truncation."""
+    if isinstance(value, bool):
+        raise ValueError(f"not an integer scan interval: {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        return int(value)
+    raise ValueError(f"not an integer scan interval: {value!r}")
+
+
 def run_service(config: dict, logger: logging.Logger):
     """Run as a persistent background process."""
+    raw_interval = config.get("ScanIntervalSeconds", 300)
     try:
-        interval = int(config.get("ScanIntervalSeconds", 300))
-    except (TypeError, ValueError, OverflowError):
+        interval = _scan_interval_value(raw_interval)
+    except ValueError:
         logger.warning(
-            f"ScanIntervalSeconds={config.get('ScanIntervalSeconds')!r} invalid"
-            " — using 300s default")
+            f"ScanIntervalSeconds={raw_interval!r} invalid — using 300s default")
         interval = 300
     # Each scan spawns real work — clamp a zero/negative/garbage interval to
     # a floor instead of letting it spin or crash the service loop.
@@ -6500,12 +6512,22 @@ def run_self_test() -> int:
 
     check("T15: Restore ledger name type guards", t_restore_non_string_name_guards)
 
-    def t_scan_interval_nonfinite_fallback():
+    def t_scan_interval_invalid_fallback():
         cfg = json.loads(
             '{"ScanIntervalSeconds": 1e999, "DryRun": true, '
             '"Blacklist": [], "Whitelist": [], '
             '"Prevention": {"ReinstallMonitor": false}}')
         assert cfg["ScanIntervalSeconds"] == float("inf")
+        assert _scan_interval_value(120) == 120
+        assert _scan_interval_value(120.0) == 120
+        for invalid in (float("inf"), float("-inf"), float("nan"),
+                        12.5, True, "120", None):
+            try:
+                _scan_interval_value(invalid)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"invalid scan interval accepted: {invalid!r}")
         messages = []
 
         class ServiceLogger:
@@ -6554,7 +6576,7 @@ def run_self_test() -> int:
                    for m in warnings), \
             f"missing invalid-interval warning: {warnings}"
 
-    check("T16: ScanIntervalSeconds non-finite fallback", t_scan_interval_nonfinite_fallback)
+    check("T16: ScanIntervalSeconds invalid fallback", t_scan_interval_invalid_fallback)
 
     print()
     passed = 0
