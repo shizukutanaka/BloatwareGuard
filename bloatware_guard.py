@@ -683,6 +683,13 @@ def run_restore(config: dict, logger: logging.Logger) -> int:
             logger.warning(f"Ledger entry with non-object JSON skipped: {entry!r}")
             continue
         name = entry.get("name", "")
+        if not isinstance(name, str):
+            logger.warning(f"Ledger entry with unsafe name skipped: {name!r}")
+            manual += 1
+            continue
+        full_name = entry.get("full_name", "")
+        if not isinstance(full_name, str):
+            full_name = ""
         if entry.get("kind") == "appx" and name:
             # Interpolated into a PowerShell string — reject anything outside
             # the package-name charset before it can break the quoting.
@@ -729,13 +736,12 @@ def run_restore(config: dict, logger: logging.Logger) -> int:
                 logger.warning(f"Capability restore failed: {name} "
                                "(Settings → Optional features)")
                 manual += 1
-        elif entry.get("kind") == "provisioned" and (name or entry.get("full_name")):
+        elif entry.get("kind") == "provisioned" and (name or full_name):
             # The provisioned payload may still exist for another user —
             # try the same re-register path before declaring it manual.
             # Get-AppxPackage -Name matches the Name property, not DisplayName
             # nor PackageName: derive Name from PackageName's first '_'
             # segment when full_name was recorded (cs parity).
-            full_name = entry.get("full_name", "")
             query_name = (full_name.split("_")[0]
                           if full_name and "_" in full_name else name)
             if not query_name or not _safe_pkg_name(query_name):
@@ -6449,6 +6455,47 @@ def run_self_test() -> int:
             globals()["run_cmd"] = orig_cmd
 
     check("T14: PowerShell JSON element guards", t_powershell_json_element_guards)
+
+    def t_restore_non_string_name_guards():
+        with tempfile.TemporaryDirectory() as td:
+            valid_appx = "Microsoft.XboxGamingOverlay"
+            valid_provisioned = "Microsoft.ZuneMusic"
+            valid_after = "Microsoft.WindowsStore"
+            ledger = Path(td) / "removed-packages.jsonl"
+            ledger.write_text("\n".join([
+                json.dumps({"kind": "appx", "name": 123}),
+                json.dumps({"kind": "appx", "name": valid_appx}),
+                json.dumps({"kind": "winget", "name": 456}),
+                json.dumps({"kind": "provisioned",
+                            "name": valid_provisioned,
+                            "full_name": 789}),
+                json.dumps({"kind": "appx", "name": valid_after}),
+            ]) + "\n", encoding="utf-8")
+            messages = []
+
+            class RestoreLogger:
+                def info(self, msg):
+                    messages.append(("info", msg))
+
+                def warning(self, msg):
+                    messages.append(("warning", msg))
+
+            orig = globals()["_reregister_appx"]
+            calls = []
+            globals()["_reregister_appx"] = lambda name: calls.append(name) or 0
+            try:
+                rc = run_restore({"BackupDirectory": td}, RestoreLogger())
+            finally:
+                globals()["_reregister_appx"] = orig
+            assert rc == 0
+            assert calls == [valid_appx, valid_provisioned, valid_after], \
+                f"restore did not continue through typed-name guards: {calls}"
+            warnings = [m for level, m in messages if level == "warning"]
+            assert len(warnings) == 2 and all(
+                "unsafe name" in m for m in warnings), \
+                f"expected unsafe-name warnings for numeric appx/winget names: {warnings}"
+
+    check("T15: Restore ledger name type guards", t_restore_non_string_name_guards)
 
     print()
     passed = 0
