@@ -5643,7 +5643,10 @@ def run_service(config: dict, logger: logging.Logger):
     """Run as a persistent background process."""
     try:
         interval = int(config.get("ScanIntervalSeconds", 300))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        logger.warning(
+            f"ScanIntervalSeconds={config.get('ScanIntervalSeconds')!r} invalid"
+            " — using 300s default")
         interval = 300
     # Each scan spawns real work — clamp a zero/negative/garbage interval to
     # a floor instead of letting it spin or crash the service loop.
@@ -6496,6 +6499,62 @@ def run_self_test() -> int:
                 f"expected unsafe-name warnings for numeric appx/winget names: {warnings}"
 
     check("T15: Restore ledger name type guards", t_restore_non_string_name_guards)
+
+    def t_scan_interval_nonfinite_fallback():
+        cfg = json.loads(
+            '{"ScanIntervalSeconds": 1e999, "DryRun": true, '
+            '"Blacklist": [], "Whitelist": [], '
+            '"Prevention": {"ReinstallMonitor": false}}')
+        assert cfg["ScanIntervalSeconds"] == float("inf")
+        messages = []
+
+        class ServiceLogger:
+            def info(self, msg):
+                messages.append(("info", msg))
+
+            def warning(self, msg):
+                messages.append(("warning", msg))
+
+            def error(self, msg):
+                messages.append(("error", msg))
+
+        class StopService(Exception):
+            pass
+
+        scan_calls = []
+        sleep_intervals = []
+        orig_run_scan = globals()["run_scan"]
+        orig_sleep = time.sleep
+
+        def fake_scan(config, logger, dry_run=False):
+            scan_calls.append(dry_run)
+
+        def fake_sleep(seconds):
+            sleep_intervals.append(seconds)
+            raise StopService()
+
+        globals()["run_scan"] = fake_scan
+        time.sleep = fake_sleep
+        try:
+            try:
+                run_service(cfg, ServiceLogger())
+            except StopService:
+                pass
+            else:
+                raise AssertionError("service loop did not reach sleep")
+        finally:
+            globals()["run_scan"] = orig_run_scan
+            time.sleep = orig_sleep
+
+        assert scan_calls == [True], f"scan did not run in dry-run mode: {scan_calls}"
+        assert sleep_intervals == [300], \
+            f"non-finite interval did not fall back to 300s: {sleep_intervals}"
+        warnings = [m for level, m in messages if level == "warning"]
+        assert any("ScanIntervalSeconds" in m and "300s default" in m
+                   for m in warnings), \
+            f"missing invalid-interval warning: {warnings}"
+
+    check("T16: ScanIntervalSeconds non-finite fallback", t_scan_interval_nonfinite_fallback)
 
     print()
     passed = 0
