@@ -1663,22 +1663,21 @@ def backup_registry_keys(logger: logging.Logger) -> bool:
         backup_dir = os.path.join(base, "BloatwareGuard", "backup")
         os.makedirs(backup_dir, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        artifacts = 0
+        artifacts = {"HKLM": 0, "services": 0, "user": 0}
 
-        def export_key(key_path, file_path):
-            nonlocal artifacts
+        def export_key(key_path, file_path, category):
             _, rc = run_cmd(["reg.exe", "export", key_path, file_path, "/y"],
                             timeout=15)
             if os.path.isfile(file_path):
                 if os.path.getsize(file_path) == 0:
                     os.remove(file_path)
                 elif rc == 0:
-                    artifacts += 1
+                    artifacts[category] += 1
 
         for i, path in enumerate(_BACKUP_KEY_PATHS):
             # reg.exe export fails for non-existent keys — expected, non-fatal
             export_key(f"HKLM\\{path}",
-                       os.path.join(backup_dir, f"{stamp}-{i}.reg"))
+                       os.path.join(backup_dir, f"{stamp}-{i}.reg"), "HKLM")
         # Per-user keys — export under each loaded interactive SID and HKCU so
         # the same safety net covers user-scope writes (the bulk of the knobs).
         roots = ["HKCU"]
@@ -1691,20 +1690,30 @@ def backup_registry_keys(logger: logging.Logger) -> bool:
             pass
         for svc in _MISC_DEMOTE_SERVICES + _EXTRA_BACKUP_SERVICES:
             export_key(f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}",
-                       os.path.join(backup_dir, f"{stamp}-s{i}.reg"))
+                       os.path.join(backup_dir, f"{stamp}-s{i}.reg"), "services")
             i += 1
         j = 0
         for root in roots:
             for path in _USER_BACKUP_KEY_PATHS:
                 export_key(f"{root}\\{path}",
-                           os.path.join(backup_dir, f"{stamp}-u{j}.reg"))
+                           os.path.join(backup_dir, f"{stamp}-u{j}.reg"), "user")
                 j += 1
-        if artifacts == 0:
+        if sum(artifacts.values()) == 0:
             logger.warning("BackupRegistry skipped: no non-empty .reg artifacts "
                            f"in {backup_dir}")
             return False
+        missing_categories = [name for name, count in artifacts.items()
+                              if count == 0]
+        if missing_categories:
+            logger.warning("BackupRegistry skipped: no non-empty .reg artifacts "
+                           "for categories: "
+                           f"{', '.join(missing_categories)} in {backup_dir}")
+            return False
         logger.info(f"Applied: BackupRegistry ({len(_BACKUP_KEY_PATHS)} HKLM + "
-                    f"{len(_USER_BACKUP_KEY_PATHS)}x{len(roots)} user keys -> {backup_dir})")
+                    f"{len(_MISC_DEMOTE_SERVICES + _EXTRA_BACKUP_SERVICES)} services + "
+                    f"{len(_USER_BACKUP_KEY_PATHS)}x{len(roots)} user keys -> {backup_dir}; "
+                    f"artifacts HKLM={artifacts['HKLM']} "
+                    f"services={artifacts['services']} user={artifacts['user']})")
         _registry_backup_done = True
         return True
     except OSError as e:
@@ -6734,9 +6743,15 @@ def run_self_test() -> int:
             mkdir_calls.append(path)
             orig_makedirs(path, exist_ok=exist_ok)
 
+        written_categories = set()
+
         def fake_run_cmd(args, timeout=30):
             export_calls.append(args)
-            if len(export_calls) == 1:
+            leaf = os.path.basename(args[3]).rsplit("-", 1)[-1]
+            category = ("services" if leaf.startswith("s")
+                        else "user" if leaf.startswith("u") else "HKLM")
+            if category not in written_categories:
+                written_categories.add(category)
                 Path(args[3]).write_text(
                     "Windows Registry Editor Version 5.00\n", encoding="utf-8")
             return "", 0
@@ -6801,13 +6816,23 @@ def run_self_test() -> int:
             export_calls.append(args)
             return "access denied", 1
 
-        def one_success_run_cmd(args, timeout=30):
-            export_calls.append(args)
-            if len(export_calls) == 1:
-                Path(args[3]).write_text(
-                    "Windows Registry Editor Version 5.00\n", encoding="utf-8")
-                return "", 0
-            return "key not found", 1
+        def category_success_run_cmd(enabled_categories):
+            written_categories = set()
+
+            def run(args, timeout=30):
+                export_calls.append(args)
+                leaf = os.path.basename(args[3]).rsplit("-", 1)[-1]
+                category = ("services" if leaf.startswith("s")
+                            else "user" if leaf.startswith("u") else "HKLM")
+                if category in enabled_categories and \
+                        category not in written_categories:
+                    written_categories.add(category)
+                    Path(args[3]).write_text(
+                        "Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                    return "", 0
+                return "key not found", 1
+
+            return run
 
         with tempfile.TemporaryDirectory() as td:
             try:
@@ -6830,19 +6855,35 @@ def run_self_test() -> int:
                     f"missing all-fail artifact warnings: {warnings}"
 
                 export_calls.clear()
-                globals()["run_cmd"] = one_success_run_cmd
+                globals()["run_cmd"] = category_success_run_cmd({"HKLM"})
+                warnings_before = len(warnings)
+                assert backup_registry_keys(logger) is False, \
+                    "HKLM-only partial backup unexpectedly passed"
+                assert not globals()["_registry_backup_done"], \
+                    "HKLM-only partial backup latched"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                partial_warnings = warnings[warnings_before:]
+                assert any("categories: services, user" in m
+                           for m in partial_warnings), \
+                    f"missing category floor warning: {partial_warnings}"
+
+                export_calls.clear()
+                globals()["run_cmd"] = category_success_run_cmd(
+                    {"HKLM", "services", "user"})
                 backup_registry_keys(logger)
                 completed_calls = len(export_calls)
                 backup_registry_keys(logger)
 
                 assert globals()["_registry_backup_done"], \
-                    "backup with one valid artifact did not latch"
-                assert completed_calls > 0, "partial-success backup issued no exports"
+                    "backup with per-category artifacts did not latch"
+                assert completed_calls > 0, "category-complete backup issued no exports"
                 assert len(export_calls) == completed_calls, \
-                    "latched partial-success backup re-ran exports"
+                    "latched category-complete backup re-ran exports"
                 infos = [m for level, m in logger.messages if level == "info"]
-                assert any("Applied: BackupRegistry" in m for m in infos), \
-                    f"partial-success backup did not complete: {infos}"
+                assert any("Applied: BackupRegistry" in m and
+                           "artifacts HKLM=1 services=1 user=1" in m
+                           for m in infos), \
+                    f"category-complete backup did not report coverage: {infos}"
             finally:
                 globals()["run_cmd"] = orig_run_cmd
                 globals()["_registry_backup_done"] = orig_done
@@ -6851,7 +6892,7 @@ def run_self_test() -> int:
                 else:
                     os.environ["PROGRAMDATA"] = orig_programdata
 
-    check("T19: BackupRegistry requires one artifact, tolerates missing keys",
+    check("T19: BackupRegistry requires per-category artifacts, tolerates missing keys",
           t_backup_registry_requires_artifact)
 
     def t_backup_failure_blocks_destructive_progression():
@@ -6943,21 +6984,47 @@ def run_self_test() -> int:
                            for m in warnings), \
                     f"missing destructive-scan gate warning: {warnings}"
 
-                def one_success_run_cmd(args, timeout=30):
-                    if args[3].endswith("-0.reg"):
-                        Path(args[3]).write_text(
-                            "Windows Registry Editor Version 5.00\n", encoding="utf-8")
-                        return "", 0
-                    return "key not found", 1
+                def category_success_run_cmd(enabled_categories):
+                    written_categories = set()
+
+                    def run(args, timeout=30):
+                        leaf = os.path.basename(args[3]).rsplit("-", 1)[-1]
+                        category = ("services" if leaf.startswith("s")
+                                    else "user" if leaf.startswith("u") else "HKLM")
+                        if category in enabled_categories and \
+                                category not in written_categories:
+                            written_categories.add(category)
+                            Path(args[3]).write_text(
+                                "Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                            return "", 0
+                        return "key not found", 1
+
+                    return run
 
                 globals()["_registry_backup_done"] = False
-                globals()["run_cmd"] = one_success_run_cmd
+                globals()["run_cmd"] = category_success_run_cmd({"HKLM"})
+                removed = run_scan(scan_cfg, logger, dry_run=False)
+                assert removed == 0, \
+                    f"HKLM-only partial backup opened destructive scan: {removed}"
+                assert not enum_calls, \
+                    "HKLM-only partial backup reached package enumeration"
+                assert not remove_calls, \
+                    f"HKLM-only partial backup invoked removal: {remove_calls}"
+                assert not globals()["_registry_backup_done"], \
+                    "HKLM-only partial backup latched in scan probe"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                assert any("categories: services, user" in m for m in warnings), \
+                    f"missing partial-category warning in scan probe: {warnings}"
+
+                globals()["_registry_backup_done"] = False
+                globals()["run_cmd"] = category_success_run_cmd(
+                    {"HKLM", "services", "user"})
                 removed = run_scan(scan_cfg, logger, dry_run=False)
                 assert removed == 1, f"backup-established scan did not proceed: {removed}"
                 assert remove_calls == ["ProbeFamily_1.0_x64__abc"], \
                     f"backup-established scan skipped removal: {remove_calls}"
                 assert globals()["_registry_backup_done"], \
-                    "one-artifact backup did not latch in scan probe"
+                    "category-complete backup did not latch in scan probe"
             finally:
                 globals()["run_cmd"] = orig_run_cmd
                 globals()["_enum_blacklisted_packages"] = orig_enum

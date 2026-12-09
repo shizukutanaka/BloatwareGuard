@@ -5161,9 +5161,14 @@ public static class RegistryGuard
         string dir, string stamp, Func<string, string, string, int?> runExport)
     {
         var exported = 0;
-        var artifacts = 0;
+        var artifacts = new Dictionary<string, int>
+        {
+            ["HKLM"] = 0,
+            ["services"] = 0,
+            ["user"] = 0,
+        };
 
-        void ExportKey(string keyPath, string file)
+        void ExportKey(string keyPath, string file, string category)
         {
             var rc = runExport("reg.exe", $"export \"{keyPath}\" \"{file}\" /y", file);
             if (!File.Exists(file))
@@ -5172,19 +5177,19 @@ public static class RegistryGuard
             if (new FileInfo(file).Length == 0)
                 File.Delete(file);
             else if (rc == 0)
-                artifacts++;
+                artifacts[category]++;
         }
 
         foreach (var path in BackupKeyPaths)
         {
             var file = Path.Combine(dir, $"{stamp}-{exported++}.reg");
             // reg.exe export fails for non-existent keys — that is expected
-            ExportKey($"HKLM\\{path}", file);
+            ExportKey($"HKLM\\{path}", file, "HKLM");
         }
         foreach (var svc in MiscBloatServices.Concat(ExtraBackupServiceNames))
         {
             var file = Path.Combine(dir, $"{stamp}-s{exported++}.reg");
-            ExportKey($"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}", file);
+            ExportKey($"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}", file, "services");
         }
         var roots = new List<string> { "HKCU" };
         try
@@ -5199,12 +5204,20 @@ public static class RegistryGuard
             foreach (var path in UserBackupKeyPaths)
             {
                 var file = Path.Combine(dir, $"{stamp}-u{exported++}.reg");
-                ExportKey($"{root}\\{path}", file);
+                ExportKey($"{root}\\{path}", file, "user");
             }
         }
-        if (artifacts == 0)
+        if (artifacts.Values.Sum() == 0)
             throw new InvalidOperationException($"no non-empty .reg artifacts in {dir}");
-        GuardLogger.Info($"Applied: BackupRegistry ({exported} keys → {dir})");
+        var missingCategories = artifacts.Where(pair => pair.Value == 0)
+            .Select(pair => pair.Key).ToList();
+        if (missingCategories.Count > 0)
+            throw new InvalidOperationException(
+                $"no non-empty .reg artifacts for categories: {string.Join(", ", missingCategories)} in {dir}");
+        var serviceCount = MiscBloatServices.Length + ExtraBackupServiceNames.Length;
+        GuardLogger.Info($"Applied: BackupRegistry ({BackupKeyPaths.Length} HKLM + " +
+            $"{serviceCount} services + {UserBackupKeyPaths.Length}x{roots.Count} user keys → {dir}; " +
+            $"artifacts HKLM={artifacts["HKLM"]} services={artifacts["services"]} user={artifacts["user"]})");
     }
 
     /// <summary>Layer 29: opt-in Print Spooler disable — the PrintNightmare
@@ -7335,7 +7348,11 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
             var exportCalls = 0;
             var completedCalls = 0;
             bool allFailedRetries;
-            bool partialSuccessLatched;
+            bool hklmOnlyBlocked;
+            bool categoryCompleteLatched;
+            int allFailWarnings;
+            int partialCategoryWarnings;
+            bool coverageReported;
 
             int? FailingExport(string fileName, string arguments, string outputFile)
             {
@@ -7343,15 +7360,24 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
                 return 1;
             }
 
-            int? OneSuccessExport(string fileName, string arguments, string outputFile)
+            Func<string, string, string, int?> CategorySuccessExport(params string[] enabledCategories)
             {
-                exportCalls++;
-                if (exportCalls == 1)
+                var enabled = enabledCategories.ToHashSet();
+                var written = new HashSet<string>();
+                return (fileName, arguments, outputFile) =>
                 {
-                    File.WriteAllText(outputFile, "Windows Registry Editor Version 5.00\n");
-                    return 0;
-                }
-                return 1;
+                    exportCalls++;
+                    var leaf = Path.GetFileName(outputFile);
+                    leaf = leaf.Substring(leaf.LastIndexOf('-') + 1);
+                    var category = leaf.StartsWith("s", StringComparison.Ordinal) ? "services" :
+                        leaf.StartsWith("u", StringComparison.Ordinal) ? "user" : "HKLM";
+                    if (enabled.Contains(category) && written.Add(category))
+                    {
+                        File.WriteAllText(outputFile, "Windows Registry Editor Version 5.00\n");
+                        return 0;
+                    }
+                    return 1;
+                };
             }
 
             try
@@ -7364,15 +7390,28 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
                     () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", FailingExport));
                 allFailedRetries = !probeDone && firstPassCalls > 0 &&
                     exportCalls == firstPassCalls * 2;
+                allFailWarnings = capture.ToString().Split('\n')
+                    .Count(line => line.Contains("BackupRegistry skipped: no non-empty .reg artifacts in "));
 
                 exportCalls = 0;
-                RegistryGuard.RunBackupOnce(ref probeDone,
-                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", OneSuccessExport));
+                var hklmOnlyExport = CategorySuccessExport("HKLM");
+                var partialResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", hklmOnlyExport));
+                hklmOnlyBlocked = !partialResult && !probeDone;
+                partialCategoryWarnings = capture.ToString().Split('\n')
+                    .Count(line => line.Contains("categories: services, user"));
+
+                exportCalls = 0;
+                var categoryCompleteExport = CategorySuccessExport("HKLM", "services", "user");
+                var completeResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", categoryCompleteExport));
                 completedCalls = exportCalls;
                 RegistryGuard.RunBackupOnce(ref probeDone,
-                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", OneSuccessExport));
-                partialSuccessLatched = probeDone && completedCalls > 0 &&
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", categoryCompleteExport));
+                categoryCompleteLatched = completeResult && probeDone && completedCalls > 0 &&
                     exportCalls == completedCalls;
+                coverageReported = capture.ToString().Contains(
+                    "artifacts HKLM=1 services=1 user=1");
             }
             finally
             {
@@ -7380,17 +7419,16 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
                 Directory.Delete(dir, recursive: true);
             }
 
-            var warnings = capture.ToString().Split('\n')
-                .Count(line => line.Contains("BackupRegistry skipped: no non-empty .reg artifacts"));
-            if (allFailedRetries && partialSuccessLatched && warnings == 2)
+            if (allFailedRetries && hklmOnlyBlocked && categoryCompleteLatched &&
+                allFailWarnings == 2 && partialCategoryWarnings == 1 && coverageReported)
             {
-                results.Add("[PASS] T11: BackupRegistry artifact floor — all-fail retries, one artifact latches");
-                GuardLogger.Info("[PASS] T11: BackupRegistry artifact floor");
+                results.Add("[PASS] T11: BackupRegistry artifact floor — all-fail retries, HKLM-only blocks, category coverage latches");
+                GuardLogger.Info("[PASS] T11: BackupRegistry category artifact floor");
                 passed++;
             }
             else
             {
-                results.Add($"[FAIL] T11: BackupRegistry artifact floor — allFailRetries:{allFailedRetries} partialLatched:{partialSuccessLatched} warnings:{warnings} done:{probeDone} calls:{exportCalls}/{completedCalls}");
+                results.Add($"[FAIL] T11: BackupRegistry artifact floor — allFailRetries:{allFailedRetries} hklmOnlyBlocked:{hklmOnlyBlocked} categoryLatched:{categoryCompleteLatched} warnings:{allFailWarnings}/{partialCategoryWarnings} coverage:{coverageReported} done:{probeDone} calls:{exportCalls}/{completedCalls}");
                 GuardLogger.Error("[FAIL] T11: BackupRegistry artifact floor mismatch");
             }
         }
