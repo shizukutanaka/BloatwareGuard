@@ -1652,6 +1652,30 @@ _USER_BACKUP_KEY_PATHS = (
 )
 
 
+_REG_EXPORT_HEADERS = (
+    b"\xff\xfe" + "Windows Registry Editor Version 5.00".encode("utf-16-le"),
+    b"Windows Registry Editor Version 5.00",
+    b"REGEDIT4",
+)
+
+
+def _reg_export_looks_valid(file_path) -> bool:
+    """An exported .reg only counts as backup coverage if it actually looks
+    like a reg.exe export: the registry-editor header at the start and a
+    complete final line. Existence + non-zero size prove neither — a
+    truncated or foreign file at the export path would otherwise latch the
+    backup gate on a safety net that cannot be restored."""
+    try:
+        with open(file_path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return False
+    if not any(data.startswith(header) for header in _REG_EXPORT_HEADERS):
+        return False
+    # UTF-16LE text ends in 0A 00; plain text ends in 0A.
+    return data.endswith(b"\n") or data.endswith(b"\x0a\x00")
+
+
 def backup_registry_keys(logger: logging.Logger) -> bool:
     """reg-export every HKLM key this tool touches into
     %ProgramData%\\BloatwareGuard\\backup\\ — once per process."""
@@ -1671,8 +1695,13 @@ def backup_registry_keys(logger: logging.Logger) -> bool:
             if os.path.isfile(file_path):
                 if os.path.getsize(file_path) == 0:
                     os.remove(file_path)
-                elif rc == 0:
+                elif rc == 0 and _reg_export_looks_valid(file_path):
                     artifacts[category] += 1
+                elif rc == 0:
+                    # reg.exe claimed success but left a file that is not a
+                    # readable .reg export — not coverage; drop it like the
+                    # empty case so the dir only holds restorable artifacts
+                    os.remove(file_path)
 
         for i, path in enumerate(_BACKUP_KEY_PATHS):
             # reg.exe export fails for non-existent keys — expected, non-fatal
@@ -7105,6 +7134,101 @@ def run_self_test() -> int:
 
     check("T20: Backup failure blocks destructive scan, prevention, and monitor",
           t_backup_failure_blocks_destructive_progression)
+
+    def t_backup_registry_rejects_invalid_reg_content():
+        class BackupLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+        logger = BackupLogger()
+        orig_run_cmd = globals()["run_cmd"]
+        orig_done = globals()["_registry_backup_done"]
+        orig_programdata = os.environ.get("PROGRAMDATA")
+        export_calls = []
+
+        valid_utf16 = ("Windows Registry Editor Version 5.00\r\n\r\n"
+                       "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Probe]\r\n"
+                       "\"A\"=dword:00000001\r\n").encode("utf-16")
+        truncated_utf16 = ("Windows Registry Editor Version 5.00\r\n\r\n"
+                           "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Pro").encode("utf-16")
+        garbage = b"GARBAGE-NOT-A-REG-FILE\x00\x01\x02" * 4
+
+        def make_run_cmd(payload):
+            def run(args, timeout=30):
+                export_calls.append(args)
+                Path(args[3]).write_bytes(payload)
+                return "", 0
+
+            return run
+
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                os.environ["PROGRAMDATA"] = td
+                backup_dir = Path(td) / "BloatwareGuard" / "backup"
+
+                # header/format unit checks (stub format used by T18/T19
+                # stays valid; foreign and truncated content does not)
+                probe = Path(td) / "probe.reg"
+                probe.write_bytes(b"Windows Registry Editor Version 5.00\n")
+                assert _reg_export_looks_valid(probe), \
+                    "header-only stub artifact no longer counts as valid"
+                probe.write_bytes(b"REGEDIT4\n[HKEY_LOCAL_MACHINE\\SOFTWARE]\n")
+                assert _reg_export_looks_valid(probe), \
+                    "REGEDIT4 artifact no longer counts as valid"
+                probe.write_bytes(garbage)
+                assert not _reg_export_looks_valid(probe), \
+                    "garbage content counted as a valid .reg export"
+                probe.write_bytes(truncated_utf16)
+                assert not _reg_export_looks_valid(probe), \
+                    "truncated export counted as a valid .reg export"
+                probe.write_bytes(valid_utf16)
+                assert _reg_export_looks_valid(probe), \
+                    "genuine UTF-16 export not counted as valid"
+
+                for label, payload in (("garbage", garbage),
+                                       ("truncated", truncated_utf16)):
+                    globals()["_registry_backup_done"] = False
+                    globals()["run_cmd"] = make_run_cmd(payload)
+                    assert backup_registry_keys(logger) is False, \
+                        f"{label} .reg content latched the backup gate"
+                    assert not globals()["_registry_backup_done"], \
+                        f"{label} .reg content set the backup latch"
+                    leftovers = list(backup_dir.glob("*.reg"))
+                    assert not leftovers, \
+                        f"{label} .reg artifacts left behind: {leftovers}"
+                warnings = [m for level, m in logger.messages
+                            if level == "warning"]
+                assert any("no non-empty .reg artifacts" in m
+                           for m in warnings), \
+                    f"invalid content did not surface the artifact warning: {warnings}"
+
+                globals()["_registry_backup_done"] = False
+                export_calls.clear()
+                globals()["run_cmd"] = make_run_cmd(valid_utf16)
+                assert backup_registry_keys(logger) is True, \
+                    "genuine exports did not establish the backup"
+                assert globals()["_registry_backup_done"], \
+                    "genuine exports did not latch"
+                completed_calls = len(export_calls)
+                backup_registry_keys(logger)
+                assert len(export_calls) == completed_calls, \
+                    "latched backup re-ran exports"
+            finally:
+                globals()["run_cmd"] = orig_run_cmd
+                globals()["_registry_backup_done"] = orig_done
+                if orig_programdata is None:
+                    os.environ.pop("PROGRAMDATA", None)
+                else:
+                    os.environ["PROGRAMDATA"] = orig_programdata
+
+    check("T21: BackupRegistry rejects non-.reg and truncated artifacts",
+          t_backup_registry_rejects_invalid_reg_content)
 
     print()
     passed = 0

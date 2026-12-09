@@ -5176,8 +5176,13 @@ public static class RegistryGuard
             // keep the dir clean when the export left an empty artifact
             if (new FileInfo(file).Length == 0)
                 File.Delete(file);
-            else if (rc == 0)
+            else if (rc == 0 && RegExportLooksValid(file))
                 artifacts[category]++;
+            else if (rc == 0)
+                // reg.exe claimed success but left a file that is not a
+                // readable .reg export — not coverage; drop it like the
+                // empty case so the dir only holds restorable artifacts
+                File.Delete(file);
         }
 
         foreach (var path in BackupKeyPaths)
@@ -5218,6 +5223,41 @@ public static class RegistryGuard
         GuardLogger.Info($"Applied: BackupRegistry ({BackupKeyPaths.Length} HKLM + " +
             $"{serviceCount} services + {UserBackupKeyPaths.Length}x{roots.Count} user keys → {dir}; " +
             $"artifacts HKLM={artifacts["HKLM"]} services={artifacts["services"]} user={artifacts["user"]})");
+    }
+
+    /// <summary>An exported .reg only counts as backup coverage if it
+    /// actually looks like a reg.exe export: the registry-editor header at
+    /// the start and a complete final line. Existence + non-zero size prove
+    /// neither — a truncated or foreign file at the export path would
+    /// otherwise latch the backup gate on a safety net that cannot be
+    /// restored.</summary>
+    internal static bool RegExportLooksValid(string file)
+    {
+        byte[] data;
+        try { data = File.ReadAllBytes(file); }
+        catch { return false; }
+        var utf16Header = new byte[] { 0xFF, 0xFE }
+            .Concat(Encoding.Unicode.GetBytes("Windows Registry Editor Version 5.00"))
+            .ToArray();
+        var headerOk = HasBytePrefix(data, utf16Header)
+            || HasBytePrefix(data, Encoding.ASCII.GetBytes("Windows Registry Editor Version 5.00"))
+            || HasBytePrefix(data, Encoding.ASCII.GetBytes("REGEDIT4"));
+        if (!headerOk)
+            return false;
+        // UTF-16LE text ends in 0A 00; plain text ends in 0A.
+        return data.Length > 0 && (data[data.Length - 1] == 0x0A
+            || (data.Length >= 2 && data[data.Length - 2] == 0x0A
+                && data[data.Length - 1] == 0x00));
+    }
+
+    private static bool HasBytePrefix(byte[] data, byte[] prefix)
+    {
+        if (data.Length < prefix.Length)
+            return false;
+        for (int i = 0; i < prefix.Length; i++)
+            if (data[i] != prefix[i])
+                return false;
+        return true;
     }
 
     /// <summary>Layer 29: opt-in Print Spooler disable — the PrintNightmare
@@ -7075,7 +7115,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 12;
+        var total = 13;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7552,6 +7592,72 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T12: Backup failure destructive gate — {ex.Message}");
+        }
+
+        // Test 13: BackupRegistry content validity — a non-.reg or truncated
+        // artifact must not latch the gate; a genuine export must
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(),
+                "bloatwareguard-content-probe-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var probeDone = false;
+            bool garbageBlocked, truncatedBlocked, validLatched, invalidRemoved;
+
+            var validUtf16 = new byte[] { 0xFF, 0xFE }.Concat(
+                Encoding.Unicode.GetBytes(
+                    "Windows Registry Editor Version 5.00\r\n\r\n" +
+                    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Probe]\r\n" +
+                    "\"A\"=dword:00000001\r\n")).ToArray();
+            var truncatedUtf16 = new byte[] { 0xFF, 0xFE }.Concat(
+                Encoding.Unicode.GetBytes(
+                    "Windows Registry Editor Version 5.00\r\n\r\n" +
+                    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Pro")).ToArray();
+            var garbage = Encoding.ASCII.GetBytes("GARBAGE-NOT-A-REG-FILE");
+
+            Func<byte[], Func<string, string, string, int?>> makeExport =
+                payload => (fileName, arguments, outputFile) =>
+                {
+                    File.WriteAllBytes(outputFile, payload);
+                    return 0;
+                };
+
+            try
+            {
+                var garbageResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", makeExport(garbage)));
+                garbageBlocked = !garbageResult && !probeDone;
+                invalidRemoved = Directory.GetFiles(dir, "*.reg").Length == 0;
+
+                var truncatedResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", makeExport(truncatedUtf16)));
+                truncatedBlocked = !truncatedResult && !probeDone &&
+                    Directory.GetFiles(dir, "*.reg").Length == 0;
+
+                var validResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", makeExport(validUtf16)));
+                validLatched = validResult && probeDone;
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+
+            if (garbageBlocked && truncatedBlocked && validLatched && invalidRemoved)
+            {
+                results.Add("[PASS] T13: BackupRegistry content validity — non-.reg and truncated artifacts rejected, genuine exports latch");
+                GuardLogger.Info("[PASS] T13: BackupRegistry content validity");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T13: BackupRegistry content validity — garbageBlocked:{garbageBlocked} truncatedBlocked:{truncatedBlocked} validLatched:{validLatched} invalidRemoved:{invalidRemoved} done:{probeDone}");
+                GuardLogger.Error("[FAIL] T13: BackupRegistry content validity mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T13: BackupRegistry content validity — {ex.Message}");
         }
 
         // Summary
