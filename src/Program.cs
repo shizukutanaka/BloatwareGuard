@@ -6050,6 +6050,8 @@ public static class ServiceConfig
 
 public class GuardService : BackgroundService
 {
+    internal const int MaxScanIntervalSeconds = (int)(0xFFFF_FFFEU / 1000U);
+
     private readonly GuardConfig _config;
 
     public GuardService()
@@ -6057,16 +6059,25 @@ public class GuardService : BackgroundService
         _config = ServiceConfig.Current;
     }
 
+    internal static (int Seconds, string? Warning) NormalizeScanInterval(int scanIntervalSeconds)
+    {
+        if (scanIntervalSeconds > MaxScanIntervalSeconds)
+            return (300, $"ScanIntervalSeconds={scanIntervalSeconds} invalid — using 300s default");
+        if (scanIntervalSeconds < 60)
+            return (60, $"ScanIntervalSeconds={scanIntervalSeconds} invalid — clamped to 60s minimum");
+        return (scanIntervalSeconds, null);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         GuardLogger.Info("=== BloatwareGuard Service Started ===");
         // Each scan spawns real work — clamp a zero/negative interval to a
         // floor instead of letting it spin or crash Task.Delay.
-        if (_config.ScanIntervalSeconds < 60)
-        {
-            GuardLogger.Warn($"ScanIntervalSeconds={_config.ScanIntervalSeconds} invalid — clamped to 60s minimum");
-            _config.ScanIntervalSeconds = 60;
-        }
+        var (scanIntervalSeconds, scanIntervalWarning) =
+            NormalizeScanInterval(_config.ScanIntervalSeconds);
+        if (scanIntervalWarning != null)
+            GuardLogger.Warn(scanIntervalWarning);
+        _config.ScanIntervalSeconds = scanIntervalSeconds;
         GuardLogger.Info($"Scan interval: {_config.ScanIntervalSeconds}s");
         GuardLogger.Info($"Blacklist entries: {_config.Blacklist.Count}");
 
@@ -6981,7 +6992,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 8;
+        var total = 9;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7174,6 +7185,40 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T8: dup check — {ex.Message}");
+        }
+
+        try
+        {
+            var boundary = GuardService.NormalizeScanInterval(GuardService.MaxScanIntervalSeconds);
+            var over = GuardService.NormalizeScanInterval(GuardService.MaxScanIntervalSeconds + 1);
+            var intMax = GuardService.NormalizeScanInterval(int.MaxValue);
+            var minute = GuardService.NormalizeScanInterval(60);
+            var low = GuardService.NormalizeScanInterval(59);
+            if (GuardService.MaxScanIntervalSeconds == 4294967 &&
+                boundary.Seconds == GuardService.MaxScanIntervalSeconds &&
+                boundary.Warning == null &&
+                over.Seconds == 300 &&
+                over.Warning != null && over.Warning.Contains("300s default") &&
+                intMax.Seconds == 300 &&
+                intMax.Warning != null && intMax.Warning.Contains("300s default") &&
+                minute.Seconds == 60 &&
+                minute.Warning == null &&
+                low.Seconds == 60 &&
+                low.Warning != null && low.Warning.Contains("60s minimum"))
+            {
+                results.Add("[PASS] T9: ScanIntervalSeconds upper bound — timer-max boundary normalized");
+                GuardLogger.Info("[PASS] T9: ScanIntervalSeconds upper bound");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T9: ScanIntervalSeconds upper bound — max:{GuardService.MaxScanIntervalSeconds} boundary:{boundary.Seconds}/{boundary.Warning ?? "null"} over:{over.Seconds}/{over.Warning ?? "null"} intmax:{intMax.Seconds}/{intMax.Warning ?? "null"} minute:{minute.Seconds}/{minute.Warning ?? "null"} low:{low.Seconds}/{low.Warning ?? "null"}");
+                GuardLogger.Error("[FAIL] T9: ScanIntervalSeconds upper bound mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T9: ScanIntervalSeconds upper bound — {ex.Message}");
         }
 
         // Summary
