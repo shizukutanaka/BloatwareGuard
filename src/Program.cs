@@ -5103,59 +5103,69 @@ public static class RegistryGuard
     /// %ProgramData%\BloatwareGuard\backup\ — once per process.</summary>
     public static void BackupRegistryKeys()
     {
-        if (_backupDone)
+        RunBackupOnce(ref _backupDone, BackupRegistryKeysCore);
+    }
+
+    internal static void RunBackupOnce(ref bool backupDone, Action backupBody)
+    {
+        if (backupDone)
             return;
-        _backupDone = true;
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "BloatwareGuard", "backup");
-            Directory.CreateDirectory(dir);
-            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-            var exported = 0;
-            foreach (var path in BackupKeyPaths)
-            {
-                var file = Path.Combine(dir, $"{stamp}-{exported++}.reg");
-                // reg.exe export fails for non-existent keys — that is expected
-                RunToolSilent("reg.exe", $"export \"HKLM\\{path}\" \"{file}\" /y");
-                // keep the dir clean when the export left an empty artifact
-                if (File.Exists(file) && new FileInfo(file).Length == 0)
-                    File.Delete(file);
-            }
-            foreach (var svc in MiscBloatServices.Concat(ExtraBackupServiceNames))
-            {
-                var file = Path.Combine(dir, $"{stamp}-s{exported++}.reg");
-                RunToolSilent("reg.exe",
-                    $"export \"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}\" \"{file}\" /y");
-                if (File.Exists(file) && new FileInfo(file).Length == 0)
-                    File.Delete(file);
-            }
-            var roots = new List<string> { "HKCU" };
-            try
-            {
-                roots.AddRange(Registry.Users.GetSubKeyNames()
-                    .Where(sid => UserSidPattern.IsMatch(sid))
-                    .Select(sid => $"HKU\\{sid}"));
-            }
-            catch { }
-            foreach (var root in roots)
-            {
-                foreach (var path in UserBackupKeyPaths)
-                {
-                    var file = Path.Combine(dir, $"{stamp}-u{exported++}.reg");
-                    RunToolSilent("reg.exe",
-                        $"export \"{root}\\{path}\" \"{file}\" /y");
-                    if (File.Exists(file) && new FileInfo(file).Length == 0)
-                        File.Delete(file);
-                }
-            }
-            GuardLogger.Info($"Applied: BackupRegistry ({exported} keys → {dir})");
+            backupBody();
+            backupDone = true;
         }
         catch (Exception ex)
         {
             GuardLogger.Warn($"BackupRegistry skipped: {ex.Message}");
         }
+    }
+
+    private static void BackupRegistryKeysCore()
+    {
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "BloatwareGuard", "backup");
+        Directory.CreateDirectory(dir);
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        var exported = 0;
+        foreach (var path in BackupKeyPaths)
+        {
+            var file = Path.Combine(dir, $"{stamp}-{exported++}.reg");
+            // reg.exe export fails for non-existent keys — that is expected
+            RunToolSilent("reg.exe", $"export \"HKLM\\{path}\" \"{file}\" /y");
+            // keep the dir clean when the export left an empty artifact
+            if (File.Exists(file) && new FileInfo(file).Length == 0)
+                File.Delete(file);
+        }
+        foreach (var svc in MiscBloatServices.Concat(ExtraBackupServiceNames))
+        {
+            var file = Path.Combine(dir, $"{stamp}-s{exported++}.reg");
+            RunToolSilent("reg.exe",
+                $"export \"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}\" \"{file}\" /y");
+            if (File.Exists(file) && new FileInfo(file).Length == 0)
+                File.Delete(file);
+        }
+        var roots = new List<string> { "HKCU" };
+        try
+        {
+            roots.AddRange(Registry.Users.GetSubKeyNames()
+                .Where(sid => UserSidPattern.IsMatch(sid))
+                .Select(sid => $"HKU\\{sid}"));
+        }
+        catch { }
+        foreach (var root in roots)
+        {
+            foreach (var path in UserBackupKeyPaths)
+            {
+                var file = Path.Combine(dir, $"{stamp}-u{exported++}.reg");
+                RunToolSilent("reg.exe",
+                    $"export \"{root}\\{path}\" \"{file}\" /y");
+                if (File.Exists(file) && new FileInfo(file).Length == 0)
+                    File.Delete(file);
+            }
+        }
+        GuardLogger.Info($"Applied: BackupRegistry ({exported} keys → {dir})");
     }
 
     /// <summary>Layer 29: opt-in Print Spooler disable — the PrintNightmare
@@ -6991,7 +7001,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 9;
+        var total = 10;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7218,6 +7228,39 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T9: ScanIntervalSeconds upper bound — {ex.Message}");
+        }
+
+        try
+        {
+            var probeDone = false;
+            var attempts = 0;
+            void FailingBackup()
+            {
+                attempts++;
+                throw new InvalidOperationException("probe");
+            }
+            void SuccessfulBackup() => attempts++;
+
+            RegistryGuard.RunBackupOnce(ref probeDone, FailingBackup);
+            RegistryGuard.RunBackupOnce(ref probeDone, FailingBackup);
+            var failureRetries = !probeDone && attempts == 2;
+            RegistryGuard.RunBackupOnce(ref probeDone, SuccessfulBackup);
+            RegistryGuard.RunBackupOnce(ref probeDone, SuccessfulBackup);
+            if (failureRetries && probeDone && attempts == 3)
+            {
+                results.Add("[PASS] T10: BackupRegistry once guard — retries after failure, latches after success");
+                GuardLogger.Info("[PASS] T10: BackupRegistry once guard");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T10: BackupRegistry once guard — failureRetries:{failureRetries} done:{probeDone} attempts:{attempts}");
+                GuardLogger.Error("[FAIL] T10: BackupRegistry once guard mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T10: BackupRegistry once guard — {ex.Message}");
         }
 
         // Summary
