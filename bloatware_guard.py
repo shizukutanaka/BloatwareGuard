@@ -1652,12 +1652,12 @@ _USER_BACKUP_KEY_PATHS = (
 )
 
 
-def backup_registry_keys(logger: logging.Logger):
+def backup_registry_keys(logger: logging.Logger) -> bool:
     """reg-export every HKLM key this tool touches into
     %ProgramData%\\BloatwareGuard\\backup\\ — once per process."""
     global _registry_backup_done
     if _registry_backup_done:
-        return
+        return True
     try:
         base = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
         backup_dir = os.path.join(base, "BloatwareGuard", "backup")
@@ -1702,24 +1702,31 @@ def backup_registry_keys(logger: logging.Logger):
         if artifacts == 0:
             logger.warning("BackupRegistry skipped: no non-empty .reg artifacts "
                            f"in {backup_dir}")
-            return
+            return False
         logger.info(f"Applied: BackupRegistry ({len(_BACKUP_KEY_PATHS)} HKLM + "
                     f"{len(_USER_BACKUP_KEY_PATHS)}x{len(roots)} user keys -> {backup_dir})")
         _registry_backup_done = True
+        return True
     except OSError as e:
         logger.warning(f"BackupRegistry skipped: {e}")
+        return False
 
 
-def apply_registry_prevention(config: dict, logger: logging.Logger):
-    import winreg
+def apply_registry_prevention(config: dict, logger: logging.Logger) -> bool:
     prev = config.get("Prevention", {})
 
+    backup_ready = True
     if prev.get("BackupRegistry", True):
         try:
-            backup_registry_keys(logger)
+            backup_ready = backup_registry_keys(logger)
 
         except Exception as e:
             logger.warning(f"BackupRegistry layer failed: {e}")
+            backup_ready = False
+    if not backup_ready:
+        logger.warning("BackupRegistry unavailable — destructive prevention changes skipped")
+        return False
+    import winreg
     cloud_content = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent"
 
     if prev.get("DisableConsumerExperiences", True):
@@ -4111,6 +4118,7 @@ def apply_registry_prevention(config: dict, logger: logging.Logger):
             logger.info("Applied: HideStartRecommendations")
         except Exception as e:
             logger.warning(f"HideStartRecommendations layer failed: {e}")
+    return True
 
 
 def disable_startup_bloat(config: dict, logger: logging.Logger):
@@ -5433,13 +5441,16 @@ def apply_prevention_layers(config: dict, logger: logging.Logger,
     Service startup, every scan pass, and the one-shot abort fallback all
     call this so layer order and per-layer error handling exist once."""
     prev = config.get("Prevention", {})
+    backup_ready = True
     if dry_run:
         logger.info("[DRY-RUN] Would apply registry prevention")
     else:
         try:
-            apply_registry_prevention(config, logger)
+            backup_ready = apply_registry_prevention(config, logger)
         except Exception as e:
             logger.warning(f"RegistryPrevention layer failed: {e}")
+    if not backup_ready:
+        return
     if prev.get("DisableOemScheduledTasks", True):
         if dry_run:
             logger.info("[DRY-RUN] Would disable OEM scheduled tasks")
@@ -5503,8 +5514,9 @@ def run_scan(config: dict, logger: logging.Logger, dry_run: bool = False) -> int
     if prev.get("BackupRegistry", True):
         if dry_run:
             logger.info("[DRY-RUN] Would export registry backup")
-        else:
-            backup_registry_keys(logger)
+        elif not backup_registry_keys(logger):
+            logger.warning("BackupRegistry unavailable — destructive scan skipped")
+            return 0
 
     # 1. Remove installed packages
     if prev.get("RemoveAppxPackages", True):
@@ -5720,7 +5732,12 @@ def run_service(config: dict, logger: logging.Logger):
             run_scan(config, logger, dry_run=config.get("DryRun", False))
 
             # Layer 7: Re-install Monitor
-            if prev.get("ReinstallMonitor", True):
+            monitor_backup_ready = (config.get("DryRun", False)
+                                    or not prev.get("BackupRegistry", True)
+                                    or _registry_backup_done)
+            if prev.get("ReinstallMonitor", True) and not monitor_backup_ready:
+                logger.warning("[MONITOR] Re-install monitor skipped: BackupRegistry unavailable")
+            elif prev.get("ReinstallMonitor", True):
                 # Keyed by DisplayName (stable across versions) → PackageName for removal
                 prov_map = dict(
                     (display, pkg_name)
@@ -6836,6 +6853,191 @@ def run_self_test() -> int:
 
     check("T19: BackupRegistry requires one artifact, tolerates missing keys",
           t_backup_registry_requires_artifact)
+
+    def t_backup_failure_blocks_destructive_progression():
+        class ProbeLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+            def error(self, msg):
+                self.messages.append(("error", msg))
+
+        def prevention_flags(**overrides):
+            base = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            flags = {key: False for key in base["Prevention"]}
+            flags.update(overrides)
+            return flags
+
+        orig_run_cmd = globals()["run_cmd"]
+        orig_enum = globals()["_enum_blacklisted_packages"]
+        orig_remove = globals()["remove_appx_package"]
+        orig_apply_prevention = globals()["apply_prevention_layers"]
+        orig_backup = globals()["backup_registry_keys"]
+        orig_set_dword = globals()["set_registry_dword"]
+        orig_oem_tasks = globals()["disable_oem_scheduled_tasks"]
+        orig_run_scan = globals()["run_scan"]
+        orig_sleep = time.sleep
+        orig_done = globals()["_registry_backup_done"]
+        orig_programdata = os.environ.get("PROGRAMDATA")
+
+        def config_for(td, **prevention):
+            return {
+                "ScanIntervalSeconds": 60,
+                "DryRun": False,
+                "Blacklist": ["Probe"],
+                "Whitelist": [],
+                "BackupDirectory": td,
+                "Prevention": prevention_flags(**prevention),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            logger = ProbeLogger()
+            enum_calls = []
+            remove_calls = []
+            prevention_calls = []
+
+            def failing_run_cmd(args, timeout=30):
+                return "access denied", 1
+
+            def fake_enum(blacklist, whitelist):
+                enum_calls.append((blacklist, whitelist))
+                return [("ProbeFamily", "ProbeApp", "C:\\probe",
+                         "ProbeFamily_1.0_x64__abc", False)]
+
+            def fake_remove(full_name):
+                remove_calls.append(full_name)
+                return True
+
+            def fake_apply_prevention(config, logger, dry_run=False):
+                prevention_calls.append(dry_run)
+
+            try:
+                os.environ["PROGRAMDATA"] = td
+                globals()["_registry_backup_done"] = False
+                globals()["run_cmd"] = failing_run_cmd
+                globals()["_enum_blacklisted_packages"] = fake_enum
+                globals()["remove_appx_package"] = fake_remove
+                globals()["apply_prevention_layers"] = fake_apply_prevention
+
+                scan_cfg = config_for(
+                    td, BackupRegistry=True, RemoveAppxPackages=True)
+                removed = run_scan(scan_cfg, logger, dry_run=False)
+                assert removed == 0, f"backup-blocked scan removed {removed}"
+                assert not enum_calls, "backup-blocked scan reached package enumeration"
+                assert not remove_calls, \
+                    f"backup-blocked scan invoked removal: {remove_calls}"
+                assert not prevention_calls, \
+                    "backup-blocked scan reached prevention layers"
+                assert not globals()["_registry_backup_done"], \
+                    "failed backup latched during scan probe"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                assert any("no non-empty .reg artifacts" in m for m in warnings), \
+                    f"missing backup failure warning: {warnings}"
+                assert any("BackupRegistry unavailable — destructive scan skipped" in m
+                           for m in warnings), \
+                    f"missing destructive-scan gate warning: {warnings}"
+
+                def one_success_run_cmd(args, timeout=30):
+                    if args[3].endswith("-0.reg"):
+                        Path(args[3]).write_text(
+                            "Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                        return "", 0
+                    return "key not found", 1
+
+                globals()["_registry_backup_done"] = False
+                globals()["run_cmd"] = one_success_run_cmd
+                removed = run_scan(scan_cfg, logger, dry_run=False)
+                assert removed == 1, f"backup-established scan did not proceed: {removed}"
+                assert remove_calls == ["ProbeFamily_1.0_x64__abc"], \
+                    f"backup-established scan skipped removal: {remove_calls}"
+                assert globals()["_registry_backup_done"], \
+                    "one-artifact backup did not latch in scan probe"
+            finally:
+                globals()["run_cmd"] = orig_run_cmd
+                globals()["_enum_blacklisted_packages"] = orig_enum
+                globals()["remove_appx_package"] = orig_remove
+                globals()["apply_prevention_layers"] = orig_apply_prevention
+                globals()["_registry_backup_done"] = orig_done
+                if orig_programdata is None:
+                    os.environ.pop("PROGRAMDATA", None)
+                else:
+                    os.environ["PROGRAMDATA"] = orig_programdata
+
+        prevention_logger = ProbeLogger()
+        registry_writes = []
+        oem_task_calls = []
+        try:
+            globals()["backup_registry_keys"] = lambda logger: False
+            globals()["set_registry_dword"] = \
+                lambda *args, **kwargs: registry_writes.append(args) or True
+            globals()["disable_oem_scheduled_tasks"] = \
+                lambda logger: oem_task_calls.append(True)
+            prevention_cfg = {
+                "Blacklist": [],
+                "Whitelist": [],
+                "Prevention": prevention_flags(
+                    BackupRegistry=True,
+                    DisableConsumerExperiences=True,
+                    DisableOemScheduledTasks=True),
+            }
+            apply_prevention_layers(prevention_cfg, prevention_logger, dry_run=False)
+            assert not registry_writes, \
+                f"backup-blocked prevention wrote registry values: {registry_writes}"
+            assert not oem_task_calls, \
+                "backup-blocked prevention reached OEM task disabling"
+            warnings = [m for level, m in prevention_logger.messages
+                        if level == "warning"]
+            assert any("BackupRegistry unavailable — destructive prevention changes skipped"
+                       in m for m in warnings), \
+                f"missing prevention gate warning: {warnings}"
+        finally:
+            globals()["backup_registry_keys"] = orig_backup
+            globals()["set_registry_dword"] = orig_set_dword
+            globals()["disable_oem_scheduled_tasks"] = orig_oem_tasks
+
+        class StopService(Exception):
+            pass
+
+        service_logger = ProbeLogger()
+        monitor_enum_calls = []
+        orig_provisioned = globals()["get_blacklisted_provisioned"]
+        try:
+            globals()["apply_prevention_layers"] = lambda config, logger: None
+            globals()["run_scan"] = lambda config, logger, dry_run=False: 0
+            globals()["get_blacklisted_provisioned"] = \
+                lambda blacklist, whitelist: monitor_enum_calls.append(True) or []
+            time.sleep = lambda seconds: (_ for _ in ()).throw(StopService())
+            globals()["_registry_backup_done"] = False
+            service_cfg = config_for(
+                td, BackupRegistry=True, ReinstallMonitor=True)
+            try:
+                run_service(service_cfg, service_logger)
+            except StopService:
+                pass
+            else:
+                raise AssertionError("service probe did not reach sleep")
+            assert not monitor_enum_calls, \
+                "backup-blocked service entered re-install monitor enumeration"
+            warnings = [m for level, m in service_logger.messages
+                        if level == "warning"]
+            assert any("[MONITOR] Re-install monitor skipped: BackupRegistry unavailable"
+                       in m for m in warnings), \
+                f"missing monitor gate warning: {warnings}"
+        finally:
+            globals()["apply_prevention_layers"] = orig_apply_prevention
+            globals()["run_scan"] = orig_run_scan
+            globals()["get_blacklisted_provisioned"] = orig_provisioned
+            time.sleep = orig_sleep
+            globals()["_registry_backup_done"] = orig_done
+
+    check("T20: Backup failure blocks destructive scan, prevention, and monitor",
+          t_backup_failure_blocks_destructive_progression)
 
     print()
     passed = 0

@@ -1441,13 +1441,34 @@ public static class RegistryGuard
     private static readonly Regex UserSidPattern =
         new(@"^S-1-5-21-\d+-\d+-\d+-\d+$", RegexOptions.Compiled);
 
-    public static void ApplyAll(PreventionLayers layers,
-                                List<string> blacklist, List<string> whitelist)
+    public static bool ApplyAll(PreventionLayers layers,
+                                List<string> blacklist, List<string> whitelist) =>
+        ApplyAll(layers, blacklist, whitelist,
+            BackupRegistryKeys, ApplyAllDestructiveLayers);
+
+    internal static bool ApplyAll(
+        PreventionLayers layers, List<string> blacklist, List<string> whitelist,
+        Func<bool> backupRegistryKeys,
+        Action<PreventionLayers, List<string>, List<string>> applyDestructiveLayers)
     {
         if (layers.BackupRegistry)
-            try { BackupRegistryKeys(); }
+        {
+            var backupReady = false;
+            try { backupReady = backupRegistryKeys(); }
             catch (Exception ex) { GuardLogger.Warn($"BackupRegistry layer failed: {ex.Message}"); }
+            if (!backupReady)
+            {
+                GuardLogger.Warn("BackupRegistry unavailable — destructive prevention changes skipped");
+                return false;
+            }
+        }
+        applyDestructiveLayers(layers, blacklist, whitelist);
+        return true;
+    }
 
+    private static void ApplyAllDestructiveLayers(PreventionLayers layers,
+                                List<string> blacklist, List<string> whitelist)
+    {
         if (layers.DisableConsumerExperiences)
             try { DisableConsumerExperiences(); }
             catch (Exception ex) { GuardLogger.Warn($"DisableConsumerExperiences layer failed: {ex.Message}"); }
@@ -5099,25 +5120,29 @@ public static class RegistryGuard
     };
     private static bool _backupDone;
 
+    internal static bool BackupEstablished => _backupDone;
+
     /// <summary>Layer 28: reg-export every HKLM key we touch into
     /// %ProgramData%\BloatwareGuard\backup\ — once per process.</summary>
-    public static void BackupRegistryKeys()
+    public static bool BackupRegistryKeys()
     {
-        RunBackupOnce(ref _backupDone, BackupRegistryKeysCore);
+        return RunBackupOnce(ref _backupDone, BackupRegistryKeysCore);
     }
 
-    internal static void RunBackupOnce(ref bool backupDone, Action backupBody)
+    internal static bool RunBackupOnce(ref bool backupDone, Action backupBody)
     {
         if (backupDone)
-            return;
+            return true;
         try
         {
             backupBody();
             backupDone = true;
+            return true;
         }
         catch (Exception ex)
         {
             GuardLogger.Warn($"BackupRegistry skipped: {ex.Message}");
+            return false;
         }
     }
 
@@ -6131,7 +6156,14 @@ public class GuardService : BackgroundService
             {
                 RunScan(_config.DryRun);
 
-                if (_config.Prevention.ReinstallMonitor)
+                var monitorBackupReady = _config.DryRun ||
+                    !_config.Prevention.BackupRegistry ||
+                    RegistryGuard.BackupEstablished;
+                if (_config.Prevention.ReinstallMonitor && !monitorBackupReady)
+                {
+                    GuardLogger.Warn("[MONITOR] Re-install monitor skipped: BackupRegistry unavailable");
+                }
+                else if (_config.Prevention.ReinstallMonitor)
                 {
                     CheckReinstalls(seenProvisioned, seenInstalled, seenWin32, firstScan);
                     firstScan = false;
@@ -6235,8 +6267,11 @@ public class GuardService : BackgroundService
     /// per-layer error handling exist once.</summary>
     internal static void ApplyPreventionLayers(GuardConfig config)
     {
-        try { RegistryGuard.ApplyAll(config.Prevention, config.Blacklist, config.Whitelist); }
+        var backupReady = true;
+        try { backupReady = RegistryGuard.ApplyAll(config.Prevention, config.Blacklist, config.Whitelist); }
         catch (Exception ex) { GuardLogger.Warn($"RegistryPrevention layer failed: {ex.Message}"); }
+        if (!backupReady)
+            return;
         // OEM updaters re-enable their tasks between boots — re-disable
         // every scan, same as the Python scan loop.
         if (config.Prevention.DisableOemScheduledTasks)
@@ -6248,7 +6283,15 @@ public class GuardService : BackgroundService
     }
 
     public void RunScanPublic(bool dryRun = false) => RunScan(dryRun);
-    private void RunScan(bool dryRun = false)
+    private void RunScan(bool dryRun = false) =>
+        RunScanWithBackupGate(dryRun, RegistryGuard.BackupRegistryKeys,
+            AppxManager.GetBlacklistedPackages, AppxManager.RemoveAppxPackage);
+
+    internal void RunScanWithBackupGate(
+        bool dryRun,
+        Func<bool> backupRegistryKeys,
+        Func<List<string>, List<string>, List<(string PackageFamilyName, string DisplayName, string PackageFullName, bool IsFramework, string? InstallPath)>> getBlacklistedPackages,
+        Func<string, bool> removeAppxPackage)
     {
         GuardLogger.Info(dryRun
             ? "Starting DRY-RUN scan (no changes will be made)..."
@@ -6268,13 +6311,17 @@ public class GuardService : BackgroundService
         // 0.5 Back up every HKLM key BEFORE any writes — this scan touches the
         // deprovision/Store-policy keys before ApplyAll would back them up;
         // the once-per-process guard makes the later call a no-op
-        if (!dryRun && _config.Prevention.BackupRegistry)
-            RegistryGuard.BackupRegistryKeys();
+        if (!dryRun && _config.Prevention.BackupRegistry &&
+            !backupRegistryKeys())
+        {
+            GuardLogger.Warn("BackupRegistry unavailable — destructive scan skipped");
+            return;
+        }
 
         // 1. Remove installed AppxPackages matching blacklist
         if (_config.Prevention.RemoveAppxPackages)
         {
-            var packages = AppxManager.GetBlacklistedPackages(_config.Blacklist, _config.Whitelist);
+            var packages = getBlacklistedPackages(_config.Blacklist, _config.Whitelist);
             foreach (var (familyName, displayName, fullName, isFramework, installPath) in packages)
             {
                 // Whitelist check
@@ -6314,7 +6361,7 @@ public class GuardService : BackgroundService
                         removed++;
                     continue;
                 }
-                else if (AppxManager.RemoveAppxPackage(fullName))
+                else if (removeAppxPackage(fullName))
                 {
                     GuardLogger.Info($"Removed AppxPackage: {familyName} ({displayName})");
                     RemovalLedger.Record(_config, "appx", displayName, familyName, fullName);
@@ -7015,7 +7062,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 11;
+        var total = 12;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7350,6 +7397,123 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T11: BackupRegistry artifact floor — {ex.Message}");
+        }
+
+        try
+        {
+            var originalServiceConfig = ServiceConfig.Current;
+            var backupDoneField = typeof(RegistryGuard).GetField("_backupDone",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            if (backupDoneField == null)
+                throw new InvalidOperationException("_backupDone field not found");
+            var originalBackupDone = (bool)(backupDoneField.GetValue(null) ?? false);
+            var originalOut = Console.Out;
+            var capture = new StringWriter();
+            var backupCalls = 0;
+            var enumCalls = 0;
+            var removeCalls = new List<string>();
+            var scanOutput = "";
+
+            PreventionLayers AllOffPrevention()
+            {
+                var layers = new PreventionLayers();
+                foreach (var prop in typeof(PreventionLayers).GetProperties()
+                    .Where(p => p.PropertyType == typeof(bool)))
+                    prop.SetValue(layers, false);
+                return layers;
+            }
+
+            try
+            {
+                var scanPrevention = AllOffPrevention();
+                scanPrevention.BackupRegistry = true;
+                scanPrevention.RemoveAppxPackages = true;
+                var scanConfig = new GuardConfig
+                {
+                    Blacklist = new List<string> { "Probe" },
+                    Whitelist = new List<string>(),
+                    Prevention = scanPrevention,
+                    BackupDirectory = Path.Combine(Path.GetTempPath(),
+                        "bloatwareguard-scan-gate-" + Guid.NewGuid().ToString("N")),
+                    DryRun = false,
+                };
+
+                Func<List<string>, List<string>, List<(string PackageFamilyName, string DisplayName, string PackageFullName, bool IsFramework, string? InstallPath)>> scanPackages =
+                    (blacklist, whitelist) =>
+                    {
+                        enumCalls++;
+                        return new List<(string PackageFamilyName, string DisplayName, string PackageFullName, bool IsFramework, string? InstallPath)>
+                        {
+                            ("ProbeFamily", "ProbeApp", "ProbeFamily_1.0_x64__abc", false, "C:\\probe"),
+                        };
+                    };
+                Func<string, bool> scanRemove = fullName =>
+                {
+                    removeCalls.Add(fullName);
+                    return true;
+                };
+                ServiceConfig.Current = scanConfig;
+                Console.SetOut(capture);
+
+                backupDoneField.SetValue(null, false);
+                Func<bool> failingBackup = () =>
+                {
+                    backupCalls++;
+                    return false;
+                };
+                new GuardService().RunScanWithBackupGate(false, failingBackup, scanPackages, scanRemove);
+
+                Func<bool> successfulBackup = () =>
+                {
+                    backupCalls++;
+                    backupDoneField.SetValue(null, true);
+                    return true;
+                };
+                new GuardService().RunScanWithBackupGate(false, successfulBackup, scanPackages, scanRemove);
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                scanOutput = capture.ToString();
+                ServiceConfig.Current = originalServiceConfig;
+                backupDoneField.SetValue(null, originalBackupDone);
+            }
+
+            var scanBlocked = backupCalls == 2 && enumCalls == 1 &&
+                removeCalls.Count == 1 && removeCalls[0] == "ProbeFamily_1.0_x64__abc" &&
+                scanOutput.Contains("BackupRegistry unavailable — destructive scan skipped");
+
+            var preventionLayers = AllOffPrevention();
+            preventionLayers.BackupRegistry = true;
+            preventionLayers.DisableConsumerExperiences = true;
+            var preventionBackupCalls = 0;
+            var destructiveCalls = 0;
+            var failedResult = RegistryGuard.ApplyAll(
+                preventionLayers, new List<string>(), new List<string>(),
+                () => { preventionBackupCalls++; return false; },
+                (layers, blacklist, whitelist) => destructiveCalls++);
+            var successResult = RegistryGuard.ApplyAll(
+                preventionLayers, new List<string>(), new List<string>(),
+                () => { preventionBackupCalls++; return true; },
+                (layers, blacklist, whitelist) => destructiveCalls++);
+            var preventionBlocked = preventionBackupCalls == 2 &&
+                !failedResult && successResult && destructiveCalls == 1;
+
+            if (scanBlocked && preventionBlocked)
+            {
+                results.Add("[PASS] T12: Backup failure blocks destructive scan and prevention");
+                GuardLogger.Info("[PASS] T12: Backup failure blocks destructive progression");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T12: Backup failure destructive gate — scanBlocked:{scanBlocked} preventionBlocked:{preventionBlocked} backup:{backupCalls}/{preventionBackupCalls} enum:{enumCalls} removals:{removeCalls.Count} destructive:{destructiveCalls}");
+                GuardLogger.Error("[FAIL] T12: Backup failure destructive gate mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T12: Backup failure destructive gate — {ex.Message}");
         }
 
         // Summary
