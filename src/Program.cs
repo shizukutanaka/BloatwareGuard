@@ -5128,23 +5128,38 @@ public static class RegistryGuard
             "BloatwareGuard", "backup");
         Directory.CreateDirectory(dir);
         var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        BackupRegistryKeysCore(dir, stamp,
+            (fileName, arguments, outputFile) => RunToolSilent(fileName, arguments));
+    }
+
+    internal static void BackupRegistryKeysCore(
+        string dir, string stamp, Func<string, string, string, int?> runExport)
+    {
         var exported = 0;
+        var artifacts = 0;
+
+        void ExportKey(string keyPath, string file)
+        {
+            var rc = runExport("reg.exe", $"export \"{keyPath}\" \"{file}\" /y", file);
+            if (!File.Exists(file))
+                return;
+            // keep the dir clean when the export left an empty artifact
+            if (new FileInfo(file).Length == 0)
+                File.Delete(file);
+            else if (rc == 0)
+                artifacts++;
+        }
+
         foreach (var path in BackupKeyPaths)
         {
             var file = Path.Combine(dir, $"{stamp}-{exported++}.reg");
             // reg.exe export fails for non-existent keys — that is expected
-            RunToolSilent("reg.exe", $"export \"HKLM\\{path}\" \"{file}\" /y");
-            // keep the dir clean when the export left an empty artifact
-            if (File.Exists(file) && new FileInfo(file).Length == 0)
-                File.Delete(file);
+            ExportKey($"HKLM\\{path}", file);
         }
         foreach (var svc in MiscBloatServices.Concat(ExtraBackupServiceNames))
         {
             var file = Path.Combine(dir, $"{stamp}-s{exported++}.reg");
-            RunToolSilent("reg.exe",
-                $"export \"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}\" \"{file}\" /y");
-            if (File.Exists(file) && new FileInfo(file).Length == 0)
-                File.Delete(file);
+            ExportKey($"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}", file);
         }
         var roots = new List<string> { "HKCU" };
         try
@@ -5159,12 +5174,11 @@ public static class RegistryGuard
             foreach (var path in UserBackupKeyPaths)
             {
                 var file = Path.Combine(dir, $"{stamp}-u{exported++}.reg");
-                RunToolSilent("reg.exe",
-                    $"export \"{root}\\{path}\" \"{file}\" /y");
-                if (File.Exists(file) && new FileInfo(file).Length == 0)
-                    File.Delete(file);
+                ExportKey($"{root}\\{path}", file);
             }
         }
+        if (artifacts == 0)
+            throw new InvalidOperationException($"no non-empty .reg artifacts in {dir}");
         GuardLogger.Info($"Applied: BackupRegistry ({exported} keys → {dir})");
     }
 
@@ -5639,7 +5653,7 @@ public static class RegistryGuard
         }
     }
 
-    private static void RunToolSilent(string fileName, string arguments)
+    private static int? RunToolSilent(string fileName, string arguments)
     {
         var psi = new ProcessStartInfo
         {
@@ -5648,7 +5662,7 @@ public static class RegistryGuard
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        Proc.Wait(psi, 15000);
+        return Proc.Wait(psi, 15000);
     }
 }
 
@@ -7001,7 +7015,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 10;
+        var total = 11;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7261,6 +7275,81 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T10: BackupRegistry once guard — {ex.Message}");
+        }
+
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(),
+                "bloatwareguard-backup-probe-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var originalOut = Console.Out;
+            var capture = new StringWriter();
+            var probeDone = false;
+            var exportCalls = 0;
+            var completedCalls = 0;
+            bool allFailedRetries;
+            bool partialSuccessLatched;
+
+            int? FailingExport(string fileName, string arguments, string outputFile)
+            {
+                exportCalls++;
+                return 1;
+            }
+
+            int? OneSuccessExport(string fileName, string arguments, string outputFile)
+            {
+                exportCalls++;
+                if (exportCalls == 1)
+                {
+                    File.WriteAllText(outputFile, "Windows Registry Editor Version 5.00\n");
+                    return 0;
+                }
+                return 1;
+            }
+
+            try
+            {
+                Console.SetOut(capture);
+                RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", FailingExport));
+                var firstPassCalls = exportCalls;
+                RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", FailingExport));
+                allFailedRetries = !probeDone && firstPassCalls > 0 &&
+                    exportCalls == firstPassCalls * 2;
+
+                exportCalls = 0;
+                RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", OneSuccessExport));
+                completedCalls = exportCalls;
+                RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", OneSuccessExport));
+                partialSuccessLatched = probeDone && completedCalls > 0 &&
+                    exportCalls == completedCalls;
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Directory.Delete(dir, recursive: true);
+            }
+
+            var warnings = capture.ToString().Split('\n')
+                .Count(line => line.Contains("BackupRegistry skipped: no non-empty .reg artifacts"));
+            if (allFailedRetries && partialSuccessLatched && warnings == 2)
+            {
+                results.Add("[PASS] T11: BackupRegistry artifact floor — all-fail retries, one artifact latches");
+                GuardLogger.Info("[PASS] T11: BackupRegistry artifact floor");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T11: BackupRegistry artifact floor — allFailRetries:{allFailedRetries} partialLatched:{partialSuccessLatched} warnings:{warnings} done:{probeDone} calls:{exportCalls}/{completedCalls}");
+                GuardLogger.Error("[FAIL] T11: BackupRegistry artifact floor mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T11: BackupRegistry artifact floor — {ex.Message}");
         }
 
         // Summary

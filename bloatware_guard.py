@@ -1663,11 +1663,22 @@ def backup_registry_keys(logger: logging.Logger):
         backup_dir = os.path.join(base, "BloatwareGuard", "backup")
         os.makedirs(backup_dir, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
+        artifacts = 0
+
+        def export_key(key_path, file_path):
+            nonlocal artifacts
+            _, rc = run_cmd(["reg.exe", "export", key_path, file_path, "/y"],
+                            timeout=15)
+            if os.path.isfile(file_path):
+                if os.path.getsize(file_path) == 0:
+                    os.remove(file_path)
+                elif rc == 0:
+                    artifacts += 1
+
         for i, path in enumerate(_BACKUP_KEY_PATHS):
             # reg.exe export fails for non-existent keys — expected, non-fatal
-            run_cmd(["reg.exe", "export", f"HKLM\\{path}",
-                     os.path.join(backup_dir, f"{stamp}-{i}.reg"), "/y"],
-                    timeout=15)
+            export_key(f"HKLM\\{path}",
+                       os.path.join(backup_dir, f"{stamp}-{i}.reg"))
         # Per-user keys — export under each loaded interactive SID and HKCU so
         # the same safety net covers user-scope writes (the bulk of the knobs).
         roots = ["HKCU"]
@@ -1679,18 +1690,19 @@ def backup_registry_keys(logger: logging.Logger):
         except Exception:
             pass
         for svc in _MISC_DEMOTE_SERVICES + _EXTRA_BACKUP_SERVICES:
-            run_cmd(["reg.exe", "export",
-                     f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}",
-                     os.path.join(backup_dir, f"{stamp}-s{i}.reg"), "/y"],
-                    timeout=15)
+            export_key(f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}",
+                       os.path.join(backup_dir, f"{stamp}-s{i}.reg"))
             i += 1
         j = 0
         for root in roots:
             for path in _USER_BACKUP_KEY_PATHS:
-                run_cmd(["reg.exe", "export", f"{root}\\{path}",
-                         os.path.join(backup_dir, f"{stamp}-u{j}.reg"), "/y"],
-                        timeout=15)
+                export_key(f"{root}\\{path}",
+                           os.path.join(backup_dir, f"{stamp}-u{j}.reg"))
                 j += 1
+        if artifacts == 0:
+            logger.warning("BackupRegistry skipped: no non-empty .reg artifacts "
+                           f"in {backup_dir}")
+            return
         logger.info(f"Applied: BackupRegistry ({len(_BACKUP_KEY_PATHS)} HKLM + "
                     f"{len(_USER_BACKUP_KEY_PATHS)}x{len(roots)} user keys -> {backup_dir})")
         _registry_backup_done = True
@@ -6693,6 +6705,7 @@ def run_self_test() -> int:
         orig_makedirs = os.makedirs
         orig_run_cmd = globals()["run_cmd"]
         orig_done = globals()["_registry_backup_done"]
+        orig_programdata = os.environ.get("PROGRAMDATA")
         mkdir_calls = []
         export_calls = []
 
@@ -6702,43 +6715,127 @@ def run_self_test() -> int:
 
         def successful_makedirs(path, exist_ok=False):
             mkdir_calls.append(path)
+            orig_makedirs(path, exist_ok=exist_ok)
 
         def fake_run_cmd(args, timeout=30):
             export_calls.append(args)
+            if len(export_calls) == 1:
+                Path(args[3]).write_text(
+                    "Windows Registry Editor Version 5.00\n", encoding="utf-8")
             return "", 0
 
-        try:
-            globals()["_registry_backup_done"] = False
-            os.makedirs = failing_makedirs
-            backup_registry_keys(logger)
-            backup_registry_keys(logger)
-            failure_retries = (not globals()["_registry_backup_done"]
-                               and len(mkdir_calls) == 2)
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                os.environ["PROGRAMDATA"] = td
+                globals()["_registry_backup_done"] = False
+                os.makedirs = failing_makedirs
+                backup_registry_keys(logger)
+                backup_registry_keys(logger)
+                failure_retries = (not globals()["_registry_backup_done"]
+                                   and len(mkdir_calls) == 2)
 
-            os.makedirs = successful_makedirs
-            globals()["run_cmd"] = fake_run_cmd
-            backup_registry_keys(logger)
-            completed_calls = len(export_calls)
-            backup_registry_keys(logger)
+                os.makedirs = successful_makedirs
+                globals()["run_cmd"] = fake_run_cmd
+                backup_registry_keys(logger)
+                completed_calls = len(export_calls)
+                backup_registry_keys(logger)
 
-            assert failure_retries, \
-                f"failed backup did not stay retryable: mkdirs={len(mkdir_calls)}"
-            assert globals()["_registry_backup_done"], \
-                "successful backup did not latch"
-            assert completed_calls > 0, "successful backup issued no exports"
-            assert len(export_calls) == completed_calls, \
-                f"latched backup re-ran exports: {len(export_calls)} != {completed_calls}"
-            warnings = [m for level, m in logger.messages if level == "warning"]
-            assert len(warnings) == 2 and all(
-                "BackupRegistry skipped: probe" in m for m in warnings), \
-                f"missing probe failure warnings: {warnings}"
-        finally:
-            os.makedirs = orig_makedirs
-            globals()["run_cmd"] = orig_run_cmd
-            globals()["_registry_backup_done"] = orig_done
+                assert failure_retries, \
+                    f"failed backup did not stay retryable: mkdirs={len(mkdir_calls)}"
+                assert globals()["_registry_backup_done"], \
+                    "successful backup did not latch"
+                assert completed_calls > 0, "successful backup issued no exports"
+                assert len(export_calls) == completed_calls, \
+                    f"latched backup re-ran exports: {len(export_calls)} != {completed_calls}"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                assert len(warnings) == 2 and all(
+                    "BackupRegistry skipped: probe" in m for m in warnings), \
+                    f"missing probe failure warnings: {warnings}"
+            finally:
+                os.makedirs = orig_makedirs
+                globals()["run_cmd"] = orig_run_cmd
+                globals()["_registry_backup_done"] = orig_done
+                if orig_programdata is None:
+                    os.environ.pop("PROGRAMDATA", None)
+                else:
+                    os.environ["PROGRAMDATA"] = orig_programdata
 
     check("T18: BackupRegistry retries after failure, latches after success",
           t_backup_registry_retries_after_failure)
+
+    def t_backup_registry_requires_artifact():
+        class BackupLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+        logger = BackupLogger()
+        orig_run_cmd = globals()["run_cmd"]
+        orig_done = globals()["_registry_backup_done"]
+        orig_programdata = os.environ.get("PROGRAMDATA")
+        export_calls = []
+
+        def failing_run_cmd(args, timeout=30):
+            export_calls.append(args)
+            return "access denied", 1
+
+        def one_success_run_cmd(args, timeout=30):
+            export_calls.append(args)
+            if len(export_calls) == 1:
+                Path(args[3]).write_text(
+                    "Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                return "", 0
+            return "key not found", 1
+
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                os.environ["PROGRAMDATA"] = td
+                globals()["_registry_backup_done"] = False
+                globals()["run_cmd"] = failing_run_cmd
+
+                backup_registry_keys(logger)
+                first_pass_calls = len(export_calls)
+                backup_registry_keys(logger)
+
+                assert first_pass_calls > 0, "backup issued no export attempts"
+                assert len(export_calls) == first_pass_calls * 2, \
+                    f"all-fail backup did not retry: {len(export_calls)}"
+                assert not globals()["_registry_backup_done"], \
+                    "all-fail backup latched without an artifact"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                assert len(warnings) == 2 and all(
+                    "no non-empty .reg artifacts" in m for m in warnings), \
+                    f"missing all-fail artifact warnings: {warnings}"
+
+                export_calls.clear()
+                globals()["run_cmd"] = one_success_run_cmd
+                backup_registry_keys(logger)
+                completed_calls = len(export_calls)
+                backup_registry_keys(logger)
+
+                assert globals()["_registry_backup_done"], \
+                    "backup with one valid artifact did not latch"
+                assert completed_calls > 0, "partial-success backup issued no exports"
+                assert len(export_calls) == completed_calls, \
+                    "latched partial-success backup re-ran exports"
+                infos = [m for level, m in logger.messages if level == "info"]
+                assert any("Applied: BackupRegistry" in m for m in infos), \
+                    f"partial-success backup did not complete: {infos}"
+            finally:
+                globals()["run_cmd"] = orig_run_cmd
+                globals()["_registry_backup_done"] = orig_done
+                if orig_programdata is None:
+                    os.environ.pop("PROGRAMDATA", None)
+                else:
+                    os.environ["PROGRAMDATA"] = orig_programdata
+
+    check("T19: BackupRegistry requires one artifact, tolerates missing keys",
+          t_backup_registry_requires_artifact)
 
     print()
     passed = 0
