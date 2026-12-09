@@ -1658,7 +1658,6 @@ def backup_registry_keys(logger: logging.Logger):
     global _registry_backup_done
     if _registry_backup_done:
         return
-    _registry_backup_done = True
     try:
         base = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
         backup_dir = os.path.join(base, "BloatwareGuard", "backup")
@@ -1694,6 +1693,7 @@ def backup_registry_keys(logger: logging.Logger):
                 j += 1
         logger.info(f"Applied: BackupRegistry ({len(_BACKUP_KEY_PATHS)} HKLM + "
                     f"{len(_USER_BACKUP_KEY_PATHS)}x{len(roots)} user keys -> {backup_dir})")
+        _registry_backup_done = True
     except OSError as e:
         logger.warning(f"BackupRegistry skipped: {e}")
 
@@ -6677,6 +6677,68 @@ def run_self_test() -> int:
             f"missing over-limit warning: {over_warnings}"
 
     check("T17: ScanIntervalSeconds upper bound", t_scan_interval_upper_bound)
+
+    def t_backup_registry_retries_after_failure():
+        class BackupLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+        logger = BackupLogger()
+        orig_makedirs = os.makedirs
+        orig_run_cmd = globals()["run_cmd"]
+        orig_done = globals()["_registry_backup_done"]
+        mkdir_calls = []
+        export_calls = []
+
+        def failing_makedirs(path, exist_ok=False):
+            mkdir_calls.append(path)
+            raise OSError("probe")
+
+        def successful_makedirs(path, exist_ok=False):
+            mkdir_calls.append(path)
+
+        def fake_run_cmd(args, timeout=30):
+            export_calls.append(args)
+            return "", 0
+
+        try:
+            globals()["_registry_backup_done"] = False
+            os.makedirs = failing_makedirs
+            backup_registry_keys(logger)
+            backup_registry_keys(logger)
+            failure_retries = (not globals()["_registry_backup_done"]
+                               and len(mkdir_calls) == 2)
+
+            os.makedirs = successful_makedirs
+            globals()["run_cmd"] = fake_run_cmd
+            backup_registry_keys(logger)
+            completed_calls = len(export_calls)
+            backup_registry_keys(logger)
+
+            assert failure_retries, \
+                f"failed backup did not stay retryable: mkdirs={len(mkdir_calls)}"
+            assert globals()["_registry_backup_done"], \
+                "successful backup did not latch"
+            assert completed_calls > 0, "successful backup issued no exports"
+            assert len(export_calls) == completed_calls, \
+                f"latched backup re-ran exports: {len(export_calls)} != {completed_calls}"
+            warnings = [m for level, m in logger.messages if level == "warning"]
+            assert len(warnings) == 2 and all(
+                "BackupRegistry skipped: probe" in m for m in warnings), \
+                f"missing probe failure warnings: {warnings}"
+        finally:
+            os.makedirs = orig_makedirs
+            globals()["run_cmd"] = orig_run_cmd
+            globals()["_registry_backup_done"] = orig_done
+
+    check("T18: BackupRegistry retries after failure, latches after success",
+          t_backup_registry_retries_after_failure)
 
     print()
     passed = 0
