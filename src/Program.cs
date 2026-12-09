@@ -1441,13 +1441,34 @@ public static class RegistryGuard
     private static readonly Regex UserSidPattern =
         new(@"^S-1-5-21-\d+-\d+-\d+-\d+$", RegexOptions.Compiled);
 
-    public static void ApplyAll(PreventionLayers layers,
-                                List<string> blacklist, List<string> whitelist)
+    public static bool ApplyAll(PreventionLayers layers,
+                                List<string> blacklist, List<string> whitelist) =>
+        ApplyAll(layers, blacklist, whitelist,
+            BackupRegistryKeys, ApplyAllDestructiveLayers);
+
+    internal static bool ApplyAll(
+        PreventionLayers layers, List<string> blacklist, List<string> whitelist,
+        Func<bool> backupRegistryKeys,
+        Action<PreventionLayers, List<string>, List<string>> applyDestructiveLayers)
     {
         if (layers.BackupRegistry)
-            try { BackupRegistryKeys(); }
+        {
+            var backupReady = false;
+            try { backupReady = backupRegistryKeys(); }
             catch (Exception ex) { GuardLogger.Warn($"BackupRegistry layer failed: {ex.Message}"); }
+            if (!backupReady)
+            {
+                GuardLogger.Warn("BackupRegistry unavailable — destructive prevention changes skipped");
+                return false;
+            }
+        }
+        applyDestructiveLayers(layers, blacklist, whitelist);
+        return true;
+    }
 
+    private static void ApplyAllDestructiveLayers(PreventionLayers layers,
+                                List<string> blacklist, List<string> whitelist)
+    {
         if (layers.DisableConsumerExperiences)
             try { DisableConsumerExperiences(); }
             catch (Exception ex) { GuardLogger.Warn($"DisableConsumerExperiences layer failed: {ex.Message}"); }
@@ -5099,63 +5120,144 @@ public static class RegistryGuard
     };
     private static bool _backupDone;
 
+    internal static bool BackupEstablished => _backupDone;
+
     /// <summary>Layer 28: reg-export every HKLM key we touch into
     /// %ProgramData%\BloatwareGuard\backup\ — once per process.</summary>
-    public static void BackupRegistryKeys()
+    public static bool BackupRegistryKeys()
     {
-        if (_backupDone)
-            return;
-        _backupDone = true;
+        return RunBackupOnce(ref _backupDone, BackupRegistryKeysCore);
+    }
+
+    internal static bool RunBackupOnce(ref bool backupDone, Action backupBody)
+    {
+        if (backupDone)
+            return true;
         try
         {
-            var dir = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                "BloatwareGuard", "backup");
-            Directory.CreateDirectory(dir);
-            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-            var exported = 0;
-            foreach (var path in BackupKeyPaths)
-            {
-                var file = Path.Combine(dir, $"{stamp}-{exported++}.reg");
-                // reg.exe export fails for non-existent keys — that is expected
-                RunToolSilent("reg.exe", $"export \"HKLM\\{path}\" \"{file}\" /y");
-                // keep the dir clean when the export left an empty artifact
-                if (File.Exists(file) && new FileInfo(file).Length == 0)
-                    File.Delete(file);
-            }
-            foreach (var svc in MiscBloatServices.Concat(ExtraBackupServiceNames))
-            {
-                var file = Path.Combine(dir, $"{stamp}-s{exported++}.reg");
-                RunToolSilent("reg.exe",
-                    $"export \"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}\" \"{file}\" /y");
-                if (File.Exists(file) && new FileInfo(file).Length == 0)
-                    File.Delete(file);
-            }
-            var roots = new List<string> { "HKCU" };
-            try
-            {
-                roots.AddRange(Registry.Users.GetSubKeyNames()
-                    .Where(sid => UserSidPattern.IsMatch(sid))
-                    .Select(sid => $"HKU\\{sid}"));
-            }
-            catch { }
-            foreach (var root in roots)
-            {
-                foreach (var path in UserBackupKeyPaths)
-                {
-                    var file = Path.Combine(dir, $"{stamp}-u{exported++}.reg");
-                    RunToolSilent("reg.exe",
-                        $"export \"{root}\\{path}\" \"{file}\" /y");
-                    if (File.Exists(file) && new FileInfo(file).Length == 0)
-                        File.Delete(file);
-                }
-            }
-            GuardLogger.Info($"Applied: BackupRegistry ({exported} keys → {dir})");
+            backupBody();
+            backupDone = true;
+            return true;
         }
         catch (Exception ex)
         {
             GuardLogger.Warn($"BackupRegistry skipped: {ex.Message}");
+            return false;
         }
+    }
+
+    private static void BackupRegistryKeysCore()
+    {
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            "BloatwareGuard", "backup");
+        Directory.CreateDirectory(dir);
+        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+        BackupRegistryKeysCore(dir, stamp,
+            (fileName, arguments, outputFile) => RunToolSilent(fileName, arguments));
+    }
+
+    internal static void BackupRegistryKeysCore(
+        string dir, string stamp, Func<string, string, string, int?> runExport)
+    {
+        var exported = 0;
+        var artifacts = new Dictionary<string, int>
+        {
+            ["HKLM"] = 0,
+            ["services"] = 0,
+            ["user"] = 0,
+        };
+
+        void ExportKey(string keyPath, string file, string category)
+        {
+            var rc = runExport("reg.exe", $"export \"{keyPath}\" \"{file}\" /y", file);
+            if (!File.Exists(file))
+                return;
+            // keep the dir clean when the export left an empty artifact
+            if (new FileInfo(file).Length == 0)
+                File.Delete(file);
+            else if (rc == 0 && RegExportLooksValid(file))
+                artifacts[category]++;
+            else if (rc == 0)
+                // reg.exe claimed success but left a file that is not a
+                // readable .reg export — not coverage; drop it like the
+                // empty case so the dir only holds restorable artifacts
+                File.Delete(file);
+        }
+
+        foreach (var path in BackupKeyPaths)
+        {
+            var file = Path.Combine(dir, $"{stamp}-{exported++}.reg");
+            // reg.exe export fails for non-existent keys — that is expected
+            ExportKey($"HKLM\\{path}", file, "HKLM");
+        }
+        foreach (var svc in MiscBloatServices.Concat(ExtraBackupServiceNames))
+        {
+            var file = Path.Combine(dir, $"{stamp}-s{exported++}.reg");
+            ExportKey($"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}", file, "services");
+        }
+        var roots = new List<string> { "HKCU" };
+        try
+        {
+            roots.AddRange(Registry.Users.GetSubKeyNames()
+                .Where(sid => UserSidPattern.IsMatch(sid))
+                .Select(sid => $"HKU\\{sid}"));
+        }
+        catch { }
+        foreach (var root in roots)
+        {
+            foreach (var path in UserBackupKeyPaths)
+            {
+                var file = Path.Combine(dir, $"{stamp}-u{exported++}.reg");
+                ExportKey($"{root}\\{path}", file, "user");
+            }
+        }
+        if (artifacts.Values.Sum() == 0)
+            throw new InvalidOperationException($"no non-empty .reg artifacts in {dir}");
+        var missingCategories = artifacts.Where(pair => pair.Value == 0)
+            .Select(pair => pair.Key).ToList();
+        if (missingCategories.Count > 0)
+            throw new InvalidOperationException(
+                $"no non-empty .reg artifacts for categories: {string.Join(", ", missingCategories)} in {dir}");
+        var serviceCount = MiscBloatServices.Length + ExtraBackupServiceNames.Length;
+        GuardLogger.Info($"Applied: BackupRegistry ({BackupKeyPaths.Length} HKLM + " +
+            $"{serviceCount} services + {UserBackupKeyPaths.Length}x{roots.Count} user keys → {dir}; " +
+            $"artifacts HKLM={artifacts["HKLM"]} services={artifacts["services"]} user={artifacts["user"]})");
+    }
+
+    /// <summary>An exported .reg only counts as backup coverage if it
+    /// actually looks like a reg.exe export: the registry-editor header at
+    /// the start and a complete final line. Existence + non-zero size prove
+    /// neither — a truncated or foreign file at the export path would
+    /// otherwise latch the backup gate on a safety net that cannot be
+    /// restored.</summary>
+    internal static bool RegExportLooksValid(string file)
+    {
+        byte[] data;
+        try { data = File.ReadAllBytes(file); }
+        catch { return false; }
+        var utf16Header = new byte[] { 0xFF, 0xFE }
+            .Concat(Encoding.Unicode.GetBytes("Windows Registry Editor Version 5.00"))
+            .ToArray();
+        var headerOk = HasBytePrefix(data, utf16Header)
+            || HasBytePrefix(data, Encoding.ASCII.GetBytes("Windows Registry Editor Version 5.00"))
+            || HasBytePrefix(data, Encoding.ASCII.GetBytes("REGEDIT4"));
+        if (!headerOk)
+            return false;
+        // UTF-16LE text ends in 0A 00; plain text ends in 0A.
+        return data.Length > 0 && (data[data.Length - 1] == 0x0A
+            || (data.Length >= 2 && data[data.Length - 2] == 0x0A
+                && data[data.Length - 1] == 0x00));
+    }
+
+    private static bool HasBytePrefix(byte[] data, byte[] prefix)
+    {
+        if (data.Length < prefix.Length)
+            return false;
+        for (int i = 0; i < prefix.Length; i++)
+            if (data[i] != prefix[i])
+                return false;
+        return true;
     }
 
     /// <summary>Layer 29: opt-in Print Spooler disable — the PrintNightmare
@@ -5377,7 +5479,6 @@ public static class RegistryGuard
         // Microsoft Pay (dead), Windows Insider, Mixed Reality, AllJoyn,
         // smart card triad
         "WalletService", "wisvc",
-        "lmhosts",
         "SharedRealitySvc", "perceptionsimulation", "Spectrum",
         // Mixed Reality OpenXR runtime — dead stack once VR/MR
         // unused (Trachti/windows-debloat Balanced tier)
@@ -5630,7 +5731,7 @@ public static class RegistryGuard
         }
     }
 
-    private static void RunToolSilent(string fileName, string arguments)
+    private static int? RunToolSilent(string fileName, string arguments)
     {
         var psi = new ProcessStartInfo
         {
@@ -5639,7 +5740,7 @@ public static class RegistryGuard
             UseShellExecute = false,
             CreateNoWindow = true
         };
-        Proc.Wait(psi, 15000);
+        return Proc.Wait(psi, 15000);
     }
 }
 
@@ -6050,6 +6151,8 @@ public static class ServiceConfig
 
 public class GuardService : BackgroundService
 {
+    internal const int MaxScanIntervalSeconds = (int)(0xFFFF_FFFEU / 1000U);
+
     private readonly GuardConfig _config;
 
     public GuardService()
@@ -6057,16 +6160,25 @@ public class GuardService : BackgroundService
         _config = ServiceConfig.Current;
     }
 
+    internal static (int Seconds, string? Warning) NormalizeScanInterval(int scanIntervalSeconds)
+    {
+        if (scanIntervalSeconds > MaxScanIntervalSeconds)
+            return (300, $"ScanIntervalSeconds={scanIntervalSeconds} invalid — using 300s default");
+        if (scanIntervalSeconds < 60)
+            return (60, $"ScanIntervalSeconds={scanIntervalSeconds} invalid — clamped to 60s minimum");
+        return (scanIntervalSeconds, null);
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         GuardLogger.Info("=== BloatwareGuard Service Started ===");
         // Each scan spawns real work — clamp a zero/negative interval to a
         // floor instead of letting it spin or crash Task.Delay.
-        if (_config.ScanIntervalSeconds < 60)
-        {
-            GuardLogger.Warn($"ScanIntervalSeconds={_config.ScanIntervalSeconds} invalid — clamped to 60s minimum");
-            _config.ScanIntervalSeconds = 60;
-        }
+        var (scanIntervalSeconds, scanIntervalWarning) =
+            NormalizeScanInterval(_config.ScanIntervalSeconds);
+        if (scanIntervalWarning != null)
+            GuardLogger.Warn(scanIntervalWarning);
+        _config.ScanIntervalSeconds = scanIntervalSeconds;
         GuardLogger.Info($"Scan interval: {_config.ScanIntervalSeconds}s");
         GuardLogger.Info($"Blacklist entries: {_config.Blacklist.Count}");
 
@@ -6097,7 +6209,14 @@ public class GuardService : BackgroundService
             {
                 RunScan(_config.DryRun);
 
-                if (_config.Prevention.ReinstallMonitor)
+                var monitorBackupReady = _config.DryRun ||
+                    !_config.Prevention.BackupRegistry ||
+                    RegistryGuard.BackupEstablished;
+                if (_config.Prevention.ReinstallMonitor && !monitorBackupReady)
+                {
+                    GuardLogger.Warn("[MONITOR] Re-install monitor skipped: BackupRegistry unavailable");
+                }
+                else if (_config.Prevention.ReinstallMonitor)
                 {
                     CheckReinstalls(seenProvisioned, seenInstalled, seenWin32, firstScan);
                     firstScan = false;
@@ -6201,8 +6320,11 @@ public class GuardService : BackgroundService
     /// per-layer error handling exist once.</summary>
     internal static void ApplyPreventionLayers(GuardConfig config)
     {
-        try { RegistryGuard.ApplyAll(config.Prevention, config.Blacklist, config.Whitelist); }
+        var backupReady = true;
+        try { backupReady = RegistryGuard.ApplyAll(config.Prevention, config.Blacklist, config.Whitelist); }
         catch (Exception ex) { GuardLogger.Warn($"RegistryPrevention layer failed: {ex.Message}"); }
+        if (!backupReady)
+            return;
         // OEM updaters re-enable their tasks between boots — re-disable
         // every scan, same as the Python scan loop.
         if (config.Prevention.DisableOemScheduledTasks)
@@ -6214,7 +6336,15 @@ public class GuardService : BackgroundService
     }
 
     public void RunScanPublic(bool dryRun = false) => RunScan(dryRun);
-    private void RunScan(bool dryRun = false)
+    private void RunScan(bool dryRun = false) =>
+        RunScanWithBackupGate(dryRun, RegistryGuard.BackupRegistryKeys,
+            AppxManager.GetBlacklistedPackages, AppxManager.RemoveAppxPackage);
+
+    internal void RunScanWithBackupGate(
+        bool dryRun,
+        Func<bool> backupRegistryKeys,
+        Func<List<string>, List<string>, List<(string PackageFamilyName, string DisplayName, string PackageFullName, bool IsFramework, string? InstallPath)>> getBlacklistedPackages,
+        Func<string, bool> removeAppxPackage)
     {
         GuardLogger.Info(dryRun
             ? "Starting DRY-RUN scan (no changes will be made)..."
@@ -6234,13 +6364,17 @@ public class GuardService : BackgroundService
         // 0.5 Back up every HKLM key BEFORE any writes — this scan touches the
         // deprovision/Store-policy keys before ApplyAll would back them up;
         // the once-per-process guard makes the later call a no-op
-        if (!dryRun && _config.Prevention.BackupRegistry)
-            RegistryGuard.BackupRegistryKeys();
+        if (!dryRun && _config.Prevention.BackupRegistry &&
+            !backupRegistryKeys())
+        {
+            GuardLogger.Warn("BackupRegistry unavailable — destructive scan skipped");
+            return;
+        }
 
         // 1. Remove installed AppxPackages matching blacklist
         if (_config.Prevention.RemoveAppxPackages)
         {
-            var packages = AppxManager.GetBlacklistedPackages(_config.Blacklist, _config.Whitelist);
+            var packages = getBlacklistedPackages(_config.Blacklist, _config.Whitelist);
             foreach (var (familyName, displayName, fullName, isFramework, installPath) in packages)
             {
                 // Whitelist check
@@ -6280,7 +6414,7 @@ public class GuardService : BackgroundService
                         removed++;
                     continue;
                 }
-                else if (AppxManager.RemoveAppxPackage(fullName))
+                else if (removeAppxPackage(fullName))
                 {
                     GuardLogger.Info($"Removed AppxPackage: {familyName} ({displayName})");
                     RemovalLedger.Record(_config, "appx", displayName, familyName, fullName);
@@ -6981,7 +7115,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 8;
+        var total = 13;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7174,6 +7308,356 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T8: dup check — {ex.Message}");
+        }
+
+        try
+        {
+            var boundary = GuardService.NormalizeScanInterval(GuardService.MaxScanIntervalSeconds);
+            var over = GuardService.NormalizeScanInterval(GuardService.MaxScanIntervalSeconds + 1);
+            var intMax = GuardService.NormalizeScanInterval(int.MaxValue);
+            var minute = GuardService.NormalizeScanInterval(60);
+            var low = GuardService.NormalizeScanInterval(59);
+            if (GuardService.MaxScanIntervalSeconds == 4294967 &&
+                boundary.Seconds == GuardService.MaxScanIntervalSeconds &&
+                boundary.Warning == null &&
+                over.Seconds == 300 &&
+                over.Warning != null && over.Warning.Contains("300s default") &&
+                intMax.Seconds == 300 &&
+                intMax.Warning != null && intMax.Warning.Contains("300s default") &&
+                minute.Seconds == 60 &&
+                minute.Warning == null &&
+                low.Seconds == 60 &&
+                low.Warning != null && low.Warning.Contains("60s minimum"))
+            {
+                results.Add("[PASS] T9: ScanIntervalSeconds upper bound — timer-max boundary normalized");
+                GuardLogger.Info("[PASS] T9: ScanIntervalSeconds upper bound");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T9: ScanIntervalSeconds upper bound — max:{GuardService.MaxScanIntervalSeconds} boundary:{boundary.Seconds}/{boundary.Warning ?? "null"} over:{over.Seconds}/{over.Warning ?? "null"} intmax:{intMax.Seconds}/{intMax.Warning ?? "null"} minute:{minute.Seconds}/{minute.Warning ?? "null"} low:{low.Seconds}/{low.Warning ?? "null"}");
+                GuardLogger.Error("[FAIL] T9: ScanIntervalSeconds upper bound mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T9: ScanIntervalSeconds upper bound — {ex.Message}");
+        }
+
+        try
+        {
+            var probeDone = false;
+            var attempts = 0;
+            void FailingBackup()
+            {
+                attempts++;
+                throw new InvalidOperationException("probe");
+            }
+            void SuccessfulBackup() => attempts++;
+
+            RegistryGuard.RunBackupOnce(ref probeDone, FailingBackup);
+            RegistryGuard.RunBackupOnce(ref probeDone, FailingBackup);
+            var failureRetries = !probeDone && attempts == 2;
+            RegistryGuard.RunBackupOnce(ref probeDone, SuccessfulBackup);
+            RegistryGuard.RunBackupOnce(ref probeDone, SuccessfulBackup);
+            if (failureRetries && probeDone && attempts == 3)
+            {
+                results.Add("[PASS] T10: BackupRegistry once guard — retries after failure, latches after success");
+                GuardLogger.Info("[PASS] T10: BackupRegistry once guard");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T10: BackupRegistry once guard — failureRetries:{failureRetries} done:{probeDone} attempts:{attempts}");
+                GuardLogger.Error("[FAIL] T10: BackupRegistry once guard mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T10: BackupRegistry once guard — {ex.Message}");
+        }
+
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(),
+                "bloatwareguard-backup-probe-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var originalOut = Console.Out;
+            var capture = new StringWriter();
+            var probeDone = false;
+            var exportCalls = 0;
+            var completedCalls = 0;
+            bool allFailedRetries;
+            bool hklmOnlyBlocked;
+            bool categoryCompleteLatched;
+            int allFailWarnings;
+            int partialCategoryWarnings;
+            bool coverageReported;
+
+            int? FailingExport(string fileName, string arguments, string outputFile)
+            {
+                exportCalls++;
+                return 1;
+            }
+
+            Func<string, string, string, int?> CategorySuccessExport(params string[] enabledCategories)
+            {
+                var enabled = enabledCategories.ToHashSet();
+                var written = new HashSet<string>();
+                return (fileName, arguments, outputFile) =>
+                {
+                    exportCalls++;
+                    var leaf = Path.GetFileName(outputFile);
+                    leaf = leaf.Substring(leaf.LastIndexOf('-') + 1);
+                    var category = leaf.StartsWith("s", StringComparison.Ordinal) ? "services" :
+                        leaf.StartsWith("u", StringComparison.Ordinal) ? "user" : "HKLM";
+                    if (enabled.Contains(category) && written.Add(category))
+                    {
+                        File.WriteAllText(outputFile, "Windows Registry Editor Version 5.00\n");
+                        return 0;
+                    }
+                    return 1;
+                };
+            }
+
+            try
+            {
+                Console.SetOut(capture);
+                RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", FailingExport));
+                var firstPassCalls = exportCalls;
+                RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", FailingExport));
+                allFailedRetries = !probeDone && firstPassCalls > 0 &&
+                    exportCalls == firstPassCalls * 2;
+                allFailWarnings = capture.ToString().Split('\n')
+                    .Count(line => line.Contains("BackupRegistry skipped: no non-empty .reg artifacts in "));
+
+                exportCalls = 0;
+                var hklmOnlyExport = CategorySuccessExport("HKLM");
+                var partialResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", hklmOnlyExport));
+                hklmOnlyBlocked = !partialResult && !probeDone;
+                partialCategoryWarnings = capture.ToString().Split('\n')
+                    .Count(line => line.Contains("categories: services, user"));
+
+                exportCalls = 0;
+                var categoryCompleteExport = CategorySuccessExport("HKLM", "services", "user");
+                var completeResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", categoryCompleteExport));
+                completedCalls = exportCalls;
+                RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", categoryCompleteExport));
+                categoryCompleteLatched = completeResult && probeDone && completedCalls > 0 &&
+                    exportCalls == completedCalls;
+                coverageReported = capture.ToString().Contains(
+                    "artifacts HKLM=1 services=1 user=1");
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                Directory.Delete(dir, recursive: true);
+            }
+
+            if (allFailedRetries && hklmOnlyBlocked && categoryCompleteLatched &&
+                allFailWarnings == 2 && partialCategoryWarnings == 1 && coverageReported)
+            {
+                results.Add("[PASS] T11: BackupRegistry artifact floor — all-fail retries, HKLM-only blocks, category coverage latches");
+                GuardLogger.Info("[PASS] T11: BackupRegistry category artifact floor");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T11: BackupRegistry artifact floor — allFailRetries:{allFailedRetries} hklmOnlyBlocked:{hklmOnlyBlocked} categoryLatched:{categoryCompleteLatched} warnings:{allFailWarnings}/{partialCategoryWarnings} coverage:{coverageReported} done:{probeDone} calls:{exportCalls}/{completedCalls}");
+                GuardLogger.Error("[FAIL] T11: BackupRegistry artifact floor mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T11: BackupRegistry artifact floor — {ex.Message}");
+        }
+
+        try
+        {
+            var originalServiceConfig = ServiceConfig.Current;
+            var backupDoneField = typeof(RegistryGuard).GetField("_backupDone",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic);
+            if (backupDoneField == null)
+                throw new InvalidOperationException("_backupDone field not found");
+            var originalBackupDone = (bool)(backupDoneField.GetValue(null) ?? false);
+            var originalOut = Console.Out;
+            var capture = new StringWriter();
+            var backupCalls = 0;
+            var enumCalls = 0;
+            var removeCalls = new List<string>();
+            var scanOutput = "";
+
+            PreventionLayers AllOffPrevention()
+            {
+                var layers = new PreventionLayers();
+                foreach (var prop in typeof(PreventionLayers).GetProperties()
+                    .Where(p => p.PropertyType == typeof(bool)))
+                    prop.SetValue(layers, false);
+                return layers;
+            }
+
+            try
+            {
+                var scanPrevention = AllOffPrevention();
+                scanPrevention.BackupRegistry = true;
+                scanPrevention.RemoveAppxPackages = true;
+                var scanConfig = new GuardConfig
+                {
+                    Blacklist = new List<string> { "Probe" },
+                    Whitelist = new List<string>(),
+                    Prevention = scanPrevention,
+                    BackupDirectory = Path.Combine(Path.GetTempPath(),
+                        "bloatwareguard-scan-gate-" + Guid.NewGuid().ToString("N")),
+                    DryRun = false,
+                };
+
+                Func<List<string>, List<string>, List<(string PackageFamilyName, string DisplayName, string PackageFullName, bool IsFramework, string? InstallPath)>> scanPackages =
+                    (blacklist, whitelist) =>
+                    {
+                        enumCalls++;
+                        return new List<(string PackageFamilyName, string DisplayName, string PackageFullName, bool IsFramework, string? InstallPath)>
+                        {
+                            ("ProbeFamily", "ProbeApp", "ProbeFamily_1.0_x64__abc", false, "C:\\probe"),
+                        };
+                    };
+                Func<string, bool> scanRemove = fullName =>
+                {
+                    removeCalls.Add(fullName);
+                    return true;
+                };
+                ServiceConfig.Current = scanConfig;
+                Console.SetOut(capture);
+
+                backupDoneField.SetValue(null, false);
+                Func<bool> failingBackup = () =>
+                {
+                    backupCalls++;
+                    return false;
+                };
+                new GuardService().RunScanWithBackupGate(false, failingBackup, scanPackages, scanRemove);
+
+                Func<bool> successfulBackup = () =>
+                {
+                    backupCalls++;
+                    backupDoneField.SetValue(null, true);
+                    return true;
+                };
+                new GuardService().RunScanWithBackupGate(false, successfulBackup, scanPackages, scanRemove);
+            }
+            finally
+            {
+                Console.SetOut(originalOut);
+                scanOutput = capture.ToString();
+                ServiceConfig.Current = originalServiceConfig;
+                backupDoneField.SetValue(null, originalBackupDone);
+            }
+
+            var scanBlocked = backupCalls == 2 && enumCalls == 1 &&
+                removeCalls.Count == 1 && removeCalls[0] == "ProbeFamily_1.0_x64__abc" &&
+                scanOutput.Contains("BackupRegistry unavailable — destructive scan skipped");
+
+            var preventionLayers = AllOffPrevention();
+            preventionLayers.BackupRegistry = true;
+            preventionLayers.DisableConsumerExperiences = true;
+            var preventionBackupCalls = 0;
+            var destructiveCalls = 0;
+            var failedResult = RegistryGuard.ApplyAll(
+                preventionLayers, new List<string>(), new List<string>(),
+                () => { preventionBackupCalls++; return false; },
+                (layers, blacklist, whitelist) => destructiveCalls++);
+            var successResult = RegistryGuard.ApplyAll(
+                preventionLayers, new List<string>(), new List<string>(),
+                () => { preventionBackupCalls++; return true; },
+                (layers, blacklist, whitelist) => destructiveCalls++);
+            var preventionBlocked = preventionBackupCalls == 2 &&
+                !failedResult && successResult && destructiveCalls == 1;
+
+            if (scanBlocked && preventionBlocked)
+            {
+                results.Add("[PASS] T12: Backup failure blocks destructive scan and prevention");
+                GuardLogger.Info("[PASS] T12: Backup failure blocks destructive progression");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T12: Backup failure destructive gate — scanBlocked:{scanBlocked} preventionBlocked:{preventionBlocked} backup:{backupCalls}/{preventionBackupCalls} enum:{enumCalls} removals:{removeCalls.Count} destructive:{destructiveCalls}");
+                GuardLogger.Error("[FAIL] T12: Backup failure destructive gate mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T12: Backup failure destructive gate — {ex.Message}");
+        }
+
+        // Test 13: BackupRegistry content validity — a non-.reg or truncated
+        // artifact must not latch the gate; a genuine export must
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(),
+                "bloatwareguard-content-probe-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var probeDone = false;
+            bool garbageBlocked, truncatedBlocked, validLatched, invalidRemoved;
+
+            var validUtf16 = new byte[] { 0xFF, 0xFE }.Concat(
+                Encoding.Unicode.GetBytes(
+                    "Windows Registry Editor Version 5.00\r\n\r\n" +
+                    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Probe]\r\n" +
+                    "\"A\"=dword:00000001\r\n")).ToArray();
+            var truncatedUtf16 = new byte[] { 0xFF, 0xFE }.Concat(
+                Encoding.Unicode.GetBytes(
+                    "Windows Registry Editor Version 5.00\r\n\r\n" +
+                    "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Pro")).ToArray();
+            var garbage = Encoding.ASCII.GetBytes("GARBAGE-NOT-A-REG-FILE");
+
+            Func<byte[], Func<string, string, string, int?>> makeExport =
+                payload => (fileName, arguments, outputFile) =>
+                {
+                    File.WriteAllBytes(outputFile, payload);
+                    return 0;
+                };
+
+            try
+            {
+                var garbageResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", makeExport(garbage)));
+                garbageBlocked = !garbageResult && !probeDone;
+                invalidRemoved = Directory.GetFiles(dir, "*.reg").Length == 0;
+
+                var truncatedResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", makeExport(truncatedUtf16)));
+                truncatedBlocked = !truncatedResult && !probeDone &&
+                    Directory.GetFiles(dir, "*.reg").Length == 0;
+
+                var validResult = RegistryGuard.RunBackupOnce(ref probeDone,
+                    () => RegistryGuard.BackupRegistryKeysCore(dir, "probe", makeExport(validUtf16)));
+                validLatched = validResult && probeDone;
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+
+            if (garbageBlocked && truncatedBlocked && validLatched && invalidRemoved)
+            {
+                results.Add("[PASS] T13: BackupRegistry content validity — non-.reg and truncated artifacts rejected, genuine exports latch");
+                GuardLogger.Info("[PASS] T13: BackupRegistry content validity");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T13: BackupRegistry content validity — garbageBlocked:{garbageBlocked} truncatedBlocked:{truncatedBlocked} validLatched:{validLatched} invalidRemoved:{invalidRemoved} done:{probeDone}");
+                GuardLogger.Error("[FAIL] T13: BackupRegistry content validity mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T13: BackupRegistry content validity — {ex.Message}");
         }
 
         // Summary

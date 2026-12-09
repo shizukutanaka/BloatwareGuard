@@ -29,6 +29,7 @@ import ctypes
 import argparse
 import logging
 import logging.handlers
+import math
 import tempfile
 import shutil
 from pathlib import Path
@@ -683,6 +684,13 @@ def run_restore(config: dict, logger: logging.Logger) -> int:
             logger.warning(f"Ledger entry with non-object JSON skipped: {entry!r}")
             continue
         name = entry.get("name", "")
+        if not isinstance(name, str):
+            logger.warning(f"Ledger entry with unsafe name skipped: {name!r}")
+            manual += 1
+            continue
+        full_name = entry.get("full_name", "")
+        if not isinstance(full_name, str):
+            full_name = ""
         if entry.get("kind") == "appx" and name:
             # Interpolated into a PowerShell string — reject anything outside
             # the package-name charset before it can break the quoting.
@@ -729,13 +737,12 @@ def run_restore(config: dict, logger: logging.Logger) -> int:
                 logger.warning(f"Capability restore failed: {name} "
                                "(Settings → Optional features)")
                 manual += 1
-        elif entry.get("kind") == "provisioned" and (name or entry.get("full_name")):
+        elif entry.get("kind") == "provisioned" and (name or full_name):
             # The provisioned payload may still exist for another user —
             # try the same re-register path before declaring it manual.
             # Get-AppxPackage -Name matches the Name property, not DisplayName
             # nor PackageName: derive Name from PackageName's first '_'
             # segment when full_name was recorded (cs parity).
-            full_name = entry.get("full_name", "")
             query_name = (full_name.split("_")[0]
                           if full_name and "_" in full_name else name)
             if not query_name or not _safe_pkg_name(query_name):
@@ -1645,23 +1652,61 @@ _USER_BACKUP_KEY_PATHS = (
 )
 
 
-def backup_registry_keys(logger: logging.Logger):
+_REG_EXPORT_HEADERS = (
+    b"\xff\xfe" + "Windows Registry Editor Version 5.00".encode("utf-16-le"),
+    b"Windows Registry Editor Version 5.00",
+    b"REGEDIT4",
+)
+
+
+def _reg_export_looks_valid(file_path) -> bool:
+    """An exported .reg only counts as backup coverage if it actually looks
+    like a reg.exe export: the registry-editor header at the start and a
+    complete final line. Existence + non-zero size prove neither — a
+    truncated or foreign file at the export path would otherwise latch the
+    backup gate on a safety net that cannot be restored."""
+    try:
+        with open(file_path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return False
+    if not any(data.startswith(header) for header in _REG_EXPORT_HEADERS):
+        return False
+    # UTF-16LE text ends in 0A 00; plain text ends in 0A.
+    return data.endswith(b"\n") or data.endswith(b"\x0a\x00")
+
+
+def backup_registry_keys(logger: logging.Logger) -> bool:
     """reg-export every HKLM key this tool touches into
     %ProgramData%\\BloatwareGuard\\backup\\ — once per process."""
     global _registry_backup_done
     if _registry_backup_done:
-        return
-    _registry_backup_done = True
+        return True
     try:
         base = os.environ.get("PROGRAMDATA", r"C:\ProgramData")
         backup_dir = os.path.join(base, "BloatwareGuard", "backup")
         os.makedirs(backup_dir, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
+        artifacts = {"HKLM": 0, "services": 0, "user": 0}
+
+        def export_key(key_path, file_path, category):
+            _, rc = run_cmd(["reg.exe", "export", key_path, file_path, "/y"],
+                            timeout=15)
+            if os.path.isfile(file_path):
+                if os.path.getsize(file_path) == 0:
+                    os.remove(file_path)
+                elif rc == 0 and _reg_export_looks_valid(file_path):
+                    artifacts[category] += 1
+                elif rc == 0:
+                    # reg.exe claimed success but left a file that is not a
+                    # readable .reg export — not coverage; drop it like the
+                    # empty case so the dir only holds restorable artifacts
+                    os.remove(file_path)
+
         for i, path in enumerate(_BACKUP_KEY_PATHS):
             # reg.exe export fails for non-existent keys — expected, non-fatal
-            run_cmd(["reg.exe", "export", f"HKLM\\{path}",
-                     os.path.join(backup_dir, f"{stamp}-{i}.reg"), "/y"],
-                    timeout=15)
+            export_key(f"HKLM\\{path}",
+                       os.path.join(backup_dir, f"{stamp}-{i}.reg"), "HKLM")
         # Per-user keys — export under each loaded interactive SID and HKCU so
         # the same safety net covers user-scope writes (the bulk of the knobs).
         roots = ["HKCU"]
@@ -1673,34 +1718,53 @@ def backup_registry_keys(logger: logging.Logger):
         except Exception:
             pass
         for svc in _MISC_DEMOTE_SERVICES + _EXTRA_BACKUP_SERVICES:
-            run_cmd(["reg.exe", "export",
-                     f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}",
-                     os.path.join(backup_dir, f"{stamp}-s{i}.reg"), "/y"],
-                    timeout=15)
+            export_key(f"HKLM\\SYSTEM\\CurrentControlSet\\Services\\{svc}",
+                       os.path.join(backup_dir, f"{stamp}-s{i}.reg"), "services")
             i += 1
         j = 0
         for root in roots:
             for path in _USER_BACKUP_KEY_PATHS:
-                run_cmd(["reg.exe", "export", f"{root}\\{path}",
-                         os.path.join(backup_dir, f"{stamp}-u{j}.reg"), "/y"],
-                        timeout=15)
+                export_key(f"{root}\\{path}",
+                           os.path.join(backup_dir, f"{stamp}-u{j}.reg"), "user")
                 j += 1
+        if sum(artifacts.values()) == 0:
+            logger.warning("BackupRegistry skipped: no non-empty .reg artifacts "
+                           f"in {backup_dir}")
+            return False
+        missing_categories = [name for name, count in artifacts.items()
+                              if count == 0]
+        if missing_categories:
+            logger.warning("BackupRegistry skipped: no non-empty .reg artifacts "
+                           "for categories: "
+                           f"{', '.join(missing_categories)} in {backup_dir}")
+            return False
         logger.info(f"Applied: BackupRegistry ({len(_BACKUP_KEY_PATHS)} HKLM + "
-                    f"{len(_USER_BACKUP_KEY_PATHS)}x{len(roots)} user keys -> {backup_dir})")
+                    f"{len(_MISC_DEMOTE_SERVICES + _EXTRA_BACKUP_SERVICES)} services + "
+                    f"{len(_USER_BACKUP_KEY_PATHS)}x{len(roots)} user keys -> {backup_dir}; "
+                    f"artifacts HKLM={artifacts['HKLM']} "
+                    f"services={artifacts['services']} user={artifacts['user']})")
+        _registry_backup_done = True
+        return True
     except OSError as e:
         logger.warning(f"BackupRegistry skipped: {e}")
+        return False
 
 
-def apply_registry_prevention(config: dict, logger: logging.Logger):
-    import winreg
+def apply_registry_prevention(config: dict, logger: logging.Logger) -> bool:
     prev = config.get("Prevention", {})
 
+    backup_ready = True
     if prev.get("BackupRegistry", True):
         try:
-            backup_registry_keys(logger)
+            backup_ready = backup_registry_keys(logger)
 
         except Exception as e:
             logger.warning(f"BackupRegistry layer failed: {e}")
+            backup_ready = False
+    if not backup_ready:
+        logger.warning("BackupRegistry unavailable — destructive prevention changes skipped")
+        return False
+    import winreg
     cloud_content = r"SOFTWARE\Policies\Microsoft\Windows\CloudContent"
 
     if prev.get("DisableConsumerExperiences", True):
@@ -4092,6 +4156,7 @@ def apply_registry_prevention(config: dict, logger: logging.Logger):
             logger.info("Applied: HideStartRecommendations")
         except Exception as e:
             logger.warning(f"HideStartRecommendations layer failed: {e}")
+    return True
 
 
 def disable_startup_bloat(config: dict, logger: logging.Logger):
@@ -5414,13 +5479,16 @@ def apply_prevention_layers(config: dict, logger: logging.Logger,
     Service startup, every scan pass, and the one-shot abort fallback all
     call this so layer order and per-layer error handling exist once."""
     prev = config.get("Prevention", {})
+    backup_ready = True
     if dry_run:
         logger.info("[DRY-RUN] Would apply registry prevention")
     else:
         try:
-            apply_registry_prevention(config, logger)
+            backup_ready = apply_registry_prevention(config, logger)
         except Exception as e:
             logger.warning(f"RegistryPrevention layer failed: {e}")
+    if not backup_ready:
+        return
     if prev.get("DisableOemScheduledTasks", True):
         if dry_run:
             logger.info("[DRY-RUN] Would disable OEM scheduled tasks")
@@ -5484,8 +5552,9 @@ def run_scan(config: dict, logger: logging.Logger, dry_run: bool = False) -> int
     if prev.get("BackupRegistry", True):
         if dry_run:
             logger.info("[DRY-RUN] Would export registry backup")
-        else:
-            backup_registry_keys(logger)
+        elif not backup_registry_keys(logger):
+            logger.warning("BackupRegistry unavailable — destructive scan skipped")
+            return 0
 
     # 1. Remove installed packages
     if prev.get("RemoveAppxPackages", True):
@@ -5633,11 +5702,36 @@ def run_scan(config: dict, logger: logging.Logger, dry_run: bool = False) -> int
 
 # ─── Service Mode ────────────────────────────────────────────────────────────
 
+# .NET 8 Task.Delay(TimeSpan) and Timer(TimeSpan) accept at most
+# 0xfffffffe milliseconds (UInt32.MaxValue - 1). The largest whole-second
+# interval inside that schedulable range is floor(0xfffffffe / 1000).
+MAX_SCAN_INTERVAL_SECONDS = 0xFFFF_FFFE // 1000
+
+
+def _scan_interval_value(value) -> int:
+    """Coerce a JSON numeric scan interval without silent truncation."""
+    if isinstance(value, bool):
+        raise ValueError(f"not an integer scan interval: {value!r}")
+    if isinstance(value, int):
+        interval = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        interval = int(value)
+    else:
+        raise ValueError(f"not an integer scan interval: {value!r}")
+    if interval > MAX_SCAN_INTERVAL_SECONDS:
+        raise ValueError(
+            f"scan interval exceeds {MAX_SCAN_INTERVAL_SECONDS}s maximum: {value!r}")
+    return interval
+
+
 def run_service(config: dict, logger: logging.Logger):
     """Run as a persistent background process."""
+    raw_interval = config.get("ScanIntervalSeconds", 300)
     try:
-        interval = int(config.get("ScanIntervalSeconds", 300))
-    except (TypeError, ValueError):
+        interval = _scan_interval_value(raw_interval)
+    except ValueError:
+        logger.warning(
+            f"ScanIntervalSeconds={raw_interval!r} invalid — using 300s default")
         interval = 300
     # Each scan spawns real work — clamp a zero/negative/garbage interval to
     # a floor instead of letting it spin or crash the service loop.
@@ -5676,7 +5770,12 @@ def run_service(config: dict, logger: logging.Logger):
             run_scan(config, logger, dry_run=config.get("DryRun", False))
 
             # Layer 7: Re-install Monitor
-            if prev.get("ReinstallMonitor", True):
+            monitor_backup_ready = (config.get("DryRun", False)
+                                    or not prev.get("BackupRegistry", True)
+                                    or _registry_backup_done)
+            if prev.get("ReinstallMonitor", True) and not monitor_backup_ready:
+                logger.warning("[MONITOR] Re-install monitor skipped: BackupRegistry unavailable")
+            elif prev.get("ReinstallMonitor", True):
                 # Keyed by DisplayName (stable across versions) → PackageName for removal
                 prov_map = dict(
                     (display, pkg_name)
@@ -6449,6 +6548,687 @@ def run_self_test() -> int:
             globals()["run_cmd"] = orig_cmd
 
     check("T14: PowerShell JSON element guards", t_powershell_json_element_guards)
+
+    def t_restore_non_string_name_guards():
+        with tempfile.TemporaryDirectory() as td:
+            valid_appx = "Microsoft.XboxGamingOverlay"
+            valid_provisioned = "Microsoft.ZuneMusic"
+            valid_after = "Microsoft.WindowsStore"
+            ledger = Path(td) / "removed-packages.jsonl"
+            ledger.write_text("\n".join([
+                json.dumps({"kind": "appx", "name": 123}),
+                json.dumps({"kind": "appx", "name": valid_appx}),
+                json.dumps({"kind": "winget", "name": 456}),
+                json.dumps({"kind": "provisioned",
+                            "name": valid_provisioned,
+                            "full_name": 789}),
+                json.dumps({"kind": "appx", "name": valid_after}),
+            ]) + "\n", encoding="utf-8")
+            messages = []
+
+            class RestoreLogger:
+                def info(self, msg):
+                    messages.append(("info", msg))
+
+                def warning(self, msg):
+                    messages.append(("warning", msg))
+
+            orig = globals()["_reregister_appx"]
+            calls = []
+            globals()["_reregister_appx"] = lambda name: calls.append(name) or 0
+            try:
+                rc = run_restore({"BackupDirectory": td}, RestoreLogger())
+            finally:
+                globals()["_reregister_appx"] = orig
+            assert rc == 0
+            assert calls == [valid_appx, valid_provisioned, valid_after], \
+                f"restore did not continue through typed-name guards: {calls}"
+            warnings = [m for level, m in messages if level == "warning"]
+            assert len(warnings) == 2 and all(
+                "unsafe name" in m for m in warnings), \
+                f"expected unsafe-name warnings for numeric appx/winget names: {warnings}"
+
+    check("T15: Restore ledger name type guards", t_restore_non_string_name_guards)
+
+    def t_scan_interval_invalid_fallback():
+        cfg = json.loads(
+            '{"ScanIntervalSeconds": 1e999, "DryRun": true, '
+            '"Blacklist": [], "Whitelist": [], '
+            '"Prevention": {"ReinstallMonitor": false}}')
+        assert cfg["ScanIntervalSeconds"] == float("inf")
+        assert _scan_interval_value(120) == 120
+        assert _scan_interval_value(120.0) == 120
+        for invalid in (float("inf"), float("-inf"), float("nan"),
+                        12.5, True, "120", None):
+            try:
+                _scan_interval_value(invalid)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(f"invalid scan interval accepted: {invalid!r}")
+        messages = []
+
+        class ServiceLogger:
+            def info(self, msg):
+                messages.append(("info", msg))
+
+            def warning(self, msg):
+                messages.append(("warning", msg))
+
+            def error(self, msg):
+                messages.append(("error", msg))
+
+        class StopService(Exception):
+            pass
+
+        scan_calls = []
+        sleep_intervals = []
+        orig_run_scan = globals()["run_scan"]
+        orig_sleep = time.sleep
+
+        def fake_scan(config, logger, dry_run=False):
+            scan_calls.append(dry_run)
+
+        def fake_sleep(seconds):
+            sleep_intervals.append(seconds)
+            raise StopService()
+
+        globals()["run_scan"] = fake_scan
+        time.sleep = fake_sleep
+        try:
+            try:
+                run_service(cfg, ServiceLogger())
+            except StopService:
+                pass
+            else:
+                raise AssertionError("service loop did not reach sleep")
+        finally:
+            globals()["run_scan"] = orig_run_scan
+            time.sleep = orig_sleep
+
+        assert scan_calls == [True], f"scan did not run in dry-run mode: {scan_calls}"
+        assert sleep_intervals == [300], \
+            f"non-finite interval did not fall back to 300s: {sleep_intervals}"
+        warnings = [m for level, m in messages if level == "warning"]
+        assert any("ScanIntervalSeconds" in m and "300s default" in m
+                   for m in warnings), \
+            f"missing invalid-interval warning: {warnings}"
+
+    check("T16: ScanIntervalSeconds invalid fallback", t_scan_interval_invalid_fallback)
+
+    def t_scan_interval_upper_bound():
+        assert MAX_SCAN_INTERVAL_SECONDS == 0xFFFFFFFE // 1000
+        assert _scan_interval_value(MAX_SCAN_INTERVAL_SECONDS) == \
+            MAX_SCAN_INTERVAL_SECONDS
+        assert _scan_interval_value(float(MAX_SCAN_INTERVAL_SECONDS)) == \
+            MAX_SCAN_INTERVAL_SECONDS
+        for too_large in (MAX_SCAN_INTERVAL_SECONDS + 1,
+                          float(MAX_SCAN_INTERVAL_SECONDS + 1),
+                          2**31 - 1, 2**31, 10**20):
+            try:
+                _scan_interval_value(too_large)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"over-limit scan interval accepted: {too_large!r}")
+
+        class ServiceLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+            def error(self, msg):
+                self.messages.append(("error", msg))
+
+        class StopService(Exception):
+            pass
+
+        def probe_sleep_interval(raw_interval):
+            cfg = {
+                "ScanIntervalSeconds": raw_interval,
+                "DryRun": True,
+                "Blacklist": [],
+                "Whitelist": [],
+                "Prevention": {"ReinstallMonitor": False},
+            }
+            logger = ServiceLogger()
+            scan_calls = []
+            sleep_intervals = []
+            orig_run_scan = globals()["run_scan"]
+            orig_sleep = time.sleep
+
+            def fake_scan(config, logger, dry_run=False):
+                scan_calls.append(dry_run)
+
+            def fake_sleep(seconds):
+                sleep_intervals.append(seconds)
+                raise StopService()
+
+            globals()["run_scan"] = fake_scan
+            time.sleep = fake_sleep
+            try:
+                try:
+                    run_service(cfg, logger)
+                except StopService:
+                    pass
+                else:
+                    raise AssertionError("service loop did not reach sleep")
+            finally:
+                globals()["run_scan"] = orig_run_scan
+                time.sleep = orig_sleep
+            assert scan_calls == [True], \
+                f"scan did not run in dry-run mode: {scan_calls}"
+            return logger.messages, sleep_intervals
+
+        boundary_messages, boundary_sleeps = \
+            probe_sleep_interval(MAX_SCAN_INTERVAL_SECONDS)
+        assert boundary_sleeps == [MAX_SCAN_INTERVAL_SECONDS], \
+            f"boundary interval did not survive: {boundary_sleeps}"
+        boundary_warnings = [m for level, m in boundary_messages if level == "warning"]
+        assert not any("300s default" in m for m in boundary_warnings), \
+            f"boundary interval fell back to default: {boundary_warnings}"
+
+        over_messages, over_sleeps = \
+            probe_sleep_interval(MAX_SCAN_INTERVAL_SECONDS + 1)
+        assert over_sleeps == [300], \
+            f"over-limit interval did not fall back to 300s: {over_sleeps}"
+        over_warnings = [m for level, m in over_messages if level == "warning"]
+        assert any("ScanIntervalSeconds" in m and "300s default" in m
+                   for m in over_warnings), \
+            f"missing over-limit warning: {over_warnings}"
+
+    check("T17: ScanIntervalSeconds upper bound", t_scan_interval_upper_bound)
+
+    def t_backup_registry_retries_after_failure():
+        class BackupLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+        logger = BackupLogger()
+        orig_makedirs = os.makedirs
+        orig_run_cmd = globals()["run_cmd"]
+        orig_done = globals()["_registry_backup_done"]
+        orig_programdata = os.environ.get("PROGRAMDATA")
+        mkdir_calls = []
+        export_calls = []
+
+        def failing_makedirs(path, exist_ok=False):
+            mkdir_calls.append(path)
+            raise OSError("probe")
+
+        def successful_makedirs(path, exist_ok=False):
+            mkdir_calls.append(path)
+            orig_makedirs(path, exist_ok=exist_ok)
+
+        written_categories = set()
+
+        def fake_run_cmd(args, timeout=30):
+            export_calls.append(args)
+            leaf = os.path.basename(args[3]).rsplit("-", 1)[-1]
+            category = ("services" if leaf.startswith("s")
+                        else "user" if leaf.startswith("u") else "HKLM")
+            if category not in written_categories:
+                written_categories.add(category)
+                Path(args[3]).write_text(
+                    "Windows Registry Editor Version 5.00\n", encoding="utf-8")
+            return "", 0
+
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                os.environ["PROGRAMDATA"] = td
+                globals()["_registry_backup_done"] = False
+                os.makedirs = failing_makedirs
+                backup_registry_keys(logger)
+                backup_registry_keys(logger)
+                failure_retries = (not globals()["_registry_backup_done"]
+                                   and len(mkdir_calls) == 2)
+
+                os.makedirs = successful_makedirs
+                globals()["run_cmd"] = fake_run_cmd
+                backup_registry_keys(logger)
+                completed_calls = len(export_calls)
+                backup_registry_keys(logger)
+
+                assert failure_retries, \
+                    f"failed backup did not stay retryable: mkdirs={len(mkdir_calls)}"
+                assert globals()["_registry_backup_done"], \
+                    "successful backup did not latch"
+                assert completed_calls > 0, "successful backup issued no exports"
+                assert len(export_calls) == completed_calls, \
+                    f"latched backup re-ran exports: {len(export_calls)} != {completed_calls}"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                assert len(warnings) == 2 and all(
+                    "BackupRegistry skipped: probe" in m for m in warnings), \
+                    f"missing probe failure warnings: {warnings}"
+            finally:
+                os.makedirs = orig_makedirs
+                globals()["run_cmd"] = orig_run_cmd
+                globals()["_registry_backup_done"] = orig_done
+                if orig_programdata is None:
+                    os.environ.pop("PROGRAMDATA", None)
+                else:
+                    os.environ["PROGRAMDATA"] = orig_programdata
+
+    check("T18: BackupRegistry retries after failure, latches after success",
+          t_backup_registry_retries_after_failure)
+
+    def t_backup_registry_requires_artifact():
+        class BackupLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+        logger = BackupLogger()
+        orig_run_cmd = globals()["run_cmd"]
+        orig_done = globals()["_registry_backup_done"]
+        orig_programdata = os.environ.get("PROGRAMDATA")
+        export_calls = []
+
+        def failing_run_cmd(args, timeout=30):
+            export_calls.append(args)
+            return "access denied", 1
+
+        def category_success_run_cmd(enabled_categories):
+            written_categories = set()
+
+            def run(args, timeout=30):
+                export_calls.append(args)
+                leaf = os.path.basename(args[3]).rsplit("-", 1)[-1]
+                category = ("services" if leaf.startswith("s")
+                            else "user" if leaf.startswith("u") else "HKLM")
+                if category in enabled_categories and \
+                        category not in written_categories:
+                    written_categories.add(category)
+                    Path(args[3]).write_text(
+                        "Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                    return "", 0
+                return "key not found", 1
+
+            return run
+
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                os.environ["PROGRAMDATA"] = td
+                globals()["_registry_backup_done"] = False
+                globals()["run_cmd"] = failing_run_cmd
+
+                backup_registry_keys(logger)
+                first_pass_calls = len(export_calls)
+                backup_registry_keys(logger)
+
+                assert first_pass_calls > 0, "backup issued no export attempts"
+                assert len(export_calls) == first_pass_calls * 2, \
+                    f"all-fail backup did not retry: {len(export_calls)}"
+                assert not globals()["_registry_backup_done"], \
+                    "all-fail backup latched without an artifact"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                assert len(warnings) == 2 and all(
+                    "no non-empty .reg artifacts" in m for m in warnings), \
+                    f"missing all-fail artifact warnings: {warnings}"
+
+                export_calls.clear()
+                globals()["run_cmd"] = category_success_run_cmd({"HKLM"})
+                warnings_before = len(warnings)
+                assert backup_registry_keys(logger) is False, \
+                    "HKLM-only partial backup unexpectedly passed"
+                assert not globals()["_registry_backup_done"], \
+                    "HKLM-only partial backup latched"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                partial_warnings = warnings[warnings_before:]
+                assert any("categories: services, user" in m
+                           for m in partial_warnings), \
+                    f"missing category floor warning: {partial_warnings}"
+
+                export_calls.clear()
+                globals()["run_cmd"] = category_success_run_cmd(
+                    {"HKLM", "services", "user"})
+                backup_registry_keys(logger)
+                completed_calls = len(export_calls)
+                backup_registry_keys(logger)
+
+                assert globals()["_registry_backup_done"], \
+                    "backup with per-category artifacts did not latch"
+                assert completed_calls > 0, "category-complete backup issued no exports"
+                assert len(export_calls) == completed_calls, \
+                    "latched category-complete backup re-ran exports"
+                infos = [m for level, m in logger.messages if level == "info"]
+                assert any("Applied: BackupRegistry" in m and
+                           "artifacts HKLM=1 services=1 user=1" in m
+                           for m in infos), \
+                    f"category-complete backup did not report coverage: {infos}"
+            finally:
+                globals()["run_cmd"] = orig_run_cmd
+                globals()["_registry_backup_done"] = orig_done
+                if orig_programdata is None:
+                    os.environ.pop("PROGRAMDATA", None)
+                else:
+                    os.environ["PROGRAMDATA"] = orig_programdata
+
+    check("T19: BackupRegistry requires per-category artifacts, tolerates missing keys",
+          t_backup_registry_requires_artifact)
+
+    def t_backup_failure_blocks_destructive_progression():
+        class ProbeLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+            def error(self, msg):
+                self.messages.append(("error", msg))
+
+        def prevention_flags(**overrides):
+            base = json.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8-sig"))
+            flags = {key: False for key in base["Prevention"]}
+            flags.update(overrides)
+            return flags
+
+        orig_run_cmd = globals()["run_cmd"]
+        orig_enum = globals()["_enum_blacklisted_packages"]
+        orig_remove = globals()["remove_appx_package"]
+        orig_apply_prevention = globals()["apply_prevention_layers"]
+        orig_backup = globals()["backup_registry_keys"]
+        orig_set_dword = globals()["set_registry_dword"]
+        orig_oem_tasks = globals()["disable_oem_scheduled_tasks"]
+        orig_run_scan = globals()["run_scan"]
+        orig_sleep = time.sleep
+        orig_done = globals()["_registry_backup_done"]
+        orig_programdata = os.environ.get("PROGRAMDATA")
+
+        def config_for(td, **prevention):
+            return {
+                "ScanIntervalSeconds": 60,
+                "DryRun": False,
+                "Blacklist": ["Probe"],
+                "Whitelist": [],
+                "BackupDirectory": td,
+                "Prevention": prevention_flags(**prevention),
+            }
+
+        with tempfile.TemporaryDirectory() as td:
+            logger = ProbeLogger()
+            enum_calls = []
+            remove_calls = []
+            prevention_calls = []
+
+            def failing_run_cmd(args, timeout=30):
+                return "access denied", 1
+
+            def fake_enum(blacklist, whitelist):
+                enum_calls.append((blacklist, whitelist))
+                return [("ProbeFamily", "ProbeApp", "C:\\probe",
+                         "ProbeFamily_1.0_x64__abc", False)]
+
+            def fake_remove(full_name):
+                remove_calls.append(full_name)
+                return True
+
+            def fake_apply_prevention(config, logger, dry_run=False):
+                prevention_calls.append(dry_run)
+
+            try:
+                os.environ["PROGRAMDATA"] = td
+                globals()["_registry_backup_done"] = False
+                globals()["run_cmd"] = failing_run_cmd
+                globals()["_enum_blacklisted_packages"] = fake_enum
+                globals()["remove_appx_package"] = fake_remove
+                globals()["apply_prevention_layers"] = fake_apply_prevention
+
+                scan_cfg = config_for(
+                    td, BackupRegistry=True, RemoveAppxPackages=True)
+                removed = run_scan(scan_cfg, logger, dry_run=False)
+                assert removed == 0, f"backup-blocked scan removed {removed}"
+                assert not enum_calls, "backup-blocked scan reached package enumeration"
+                assert not remove_calls, \
+                    f"backup-blocked scan invoked removal: {remove_calls}"
+                assert not prevention_calls, \
+                    "backup-blocked scan reached prevention layers"
+                assert not globals()["_registry_backup_done"], \
+                    "failed backup latched during scan probe"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                assert any("no non-empty .reg artifacts" in m for m in warnings), \
+                    f"missing backup failure warning: {warnings}"
+                assert any("BackupRegistry unavailable — destructive scan skipped" in m
+                           for m in warnings), \
+                    f"missing destructive-scan gate warning: {warnings}"
+
+                def category_success_run_cmd(enabled_categories):
+                    written_categories = set()
+
+                    def run(args, timeout=30):
+                        leaf = os.path.basename(args[3]).rsplit("-", 1)[-1]
+                        category = ("services" if leaf.startswith("s")
+                                    else "user" if leaf.startswith("u") else "HKLM")
+                        if category in enabled_categories and \
+                                category not in written_categories:
+                            written_categories.add(category)
+                            Path(args[3]).write_text(
+                                "Windows Registry Editor Version 5.00\n", encoding="utf-8")
+                            return "", 0
+                        return "key not found", 1
+
+                    return run
+
+                globals()["_registry_backup_done"] = False
+                globals()["run_cmd"] = category_success_run_cmd({"HKLM"})
+                removed = run_scan(scan_cfg, logger, dry_run=False)
+                assert removed == 0, \
+                    f"HKLM-only partial backup opened destructive scan: {removed}"
+                assert not enum_calls, \
+                    "HKLM-only partial backup reached package enumeration"
+                assert not remove_calls, \
+                    f"HKLM-only partial backup invoked removal: {remove_calls}"
+                assert not globals()["_registry_backup_done"], \
+                    "HKLM-only partial backup latched in scan probe"
+                warnings = [m for level, m in logger.messages if level == "warning"]
+                assert any("categories: services, user" in m for m in warnings), \
+                    f"missing partial-category warning in scan probe: {warnings}"
+
+                globals()["_registry_backup_done"] = False
+                globals()["run_cmd"] = category_success_run_cmd(
+                    {"HKLM", "services", "user"})
+                removed = run_scan(scan_cfg, logger, dry_run=False)
+                assert removed == 1, f"backup-established scan did not proceed: {removed}"
+                assert remove_calls == ["ProbeFamily_1.0_x64__abc"], \
+                    f"backup-established scan skipped removal: {remove_calls}"
+                assert globals()["_registry_backup_done"], \
+                    "category-complete backup did not latch in scan probe"
+            finally:
+                globals()["run_cmd"] = orig_run_cmd
+                globals()["_enum_blacklisted_packages"] = orig_enum
+                globals()["remove_appx_package"] = orig_remove
+                globals()["apply_prevention_layers"] = orig_apply_prevention
+                globals()["_registry_backup_done"] = orig_done
+                if orig_programdata is None:
+                    os.environ.pop("PROGRAMDATA", None)
+                else:
+                    os.environ["PROGRAMDATA"] = orig_programdata
+
+        prevention_logger = ProbeLogger()
+        registry_writes = []
+        oem_task_calls = []
+        try:
+            globals()["backup_registry_keys"] = lambda logger: False
+            globals()["set_registry_dword"] = \
+                lambda *args, **kwargs: registry_writes.append(args) or True
+            globals()["disable_oem_scheduled_tasks"] = \
+                lambda logger: oem_task_calls.append(True)
+            prevention_cfg = {
+                "Blacklist": [],
+                "Whitelist": [],
+                "Prevention": prevention_flags(
+                    BackupRegistry=True,
+                    DisableConsumerExperiences=True,
+                    DisableOemScheduledTasks=True),
+            }
+            apply_prevention_layers(prevention_cfg, prevention_logger, dry_run=False)
+            assert not registry_writes, \
+                f"backup-blocked prevention wrote registry values: {registry_writes}"
+            assert not oem_task_calls, \
+                "backup-blocked prevention reached OEM task disabling"
+            warnings = [m for level, m in prevention_logger.messages
+                        if level == "warning"]
+            assert any("BackupRegistry unavailable — destructive prevention changes skipped"
+                       in m for m in warnings), \
+                f"missing prevention gate warning: {warnings}"
+        finally:
+            globals()["backup_registry_keys"] = orig_backup
+            globals()["set_registry_dword"] = orig_set_dword
+            globals()["disable_oem_scheduled_tasks"] = orig_oem_tasks
+
+        class StopService(Exception):
+            pass
+
+        service_logger = ProbeLogger()
+        monitor_enum_calls = []
+        orig_provisioned = globals()["get_blacklisted_provisioned"]
+        try:
+            globals()["apply_prevention_layers"] = lambda config, logger: None
+            globals()["run_scan"] = lambda config, logger, dry_run=False: 0
+            globals()["get_blacklisted_provisioned"] = \
+                lambda blacklist, whitelist: monitor_enum_calls.append(True) or []
+            time.sleep = lambda seconds: (_ for _ in ()).throw(StopService())
+            globals()["_registry_backup_done"] = False
+            service_cfg = config_for(
+                td, BackupRegistry=True, ReinstallMonitor=True)
+            try:
+                run_service(service_cfg, service_logger)
+            except StopService:
+                pass
+            else:
+                raise AssertionError("service probe did not reach sleep")
+            assert not monitor_enum_calls, \
+                "backup-blocked service entered re-install monitor enumeration"
+            warnings = [m for level, m in service_logger.messages
+                        if level == "warning"]
+            assert any("[MONITOR] Re-install monitor skipped: BackupRegistry unavailable"
+                       in m for m in warnings), \
+                f"missing monitor gate warning: {warnings}"
+        finally:
+            globals()["apply_prevention_layers"] = orig_apply_prevention
+            globals()["run_scan"] = orig_run_scan
+            globals()["get_blacklisted_provisioned"] = orig_provisioned
+            time.sleep = orig_sleep
+            globals()["_registry_backup_done"] = orig_done
+
+    check("T20: Backup failure blocks destructive scan, prevention, and monitor",
+          t_backup_failure_blocks_destructive_progression)
+
+    def t_backup_registry_rejects_invalid_reg_content():
+        class BackupLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+        logger = BackupLogger()
+        orig_run_cmd = globals()["run_cmd"]
+        orig_done = globals()["_registry_backup_done"]
+        orig_programdata = os.environ.get("PROGRAMDATA")
+        export_calls = []
+
+        valid_utf16 = ("Windows Registry Editor Version 5.00\r\n\r\n"
+                       "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Probe]\r\n"
+                       "\"A\"=dword:00000001\r\n").encode("utf-16")
+        truncated_utf16 = ("Windows Registry Editor Version 5.00\r\n\r\n"
+                           "[HKEY_LOCAL_MACHINE\\SOFTWARE\\Pro").encode("utf-16")
+        garbage = b"GARBAGE-NOT-A-REG-FILE\x00\x01\x02" * 4
+
+        def make_run_cmd(payload):
+            def run(args, timeout=30):
+                export_calls.append(args)
+                Path(args[3]).write_bytes(payload)
+                return "", 0
+
+            return run
+
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                os.environ["PROGRAMDATA"] = td
+                backup_dir = Path(td) / "BloatwareGuard" / "backup"
+
+                # header/format unit checks (stub format used by T18/T19
+                # stays valid; foreign and truncated content does not)
+                probe = Path(td) / "probe.reg"
+                probe.write_bytes(b"Windows Registry Editor Version 5.00\n")
+                assert _reg_export_looks_valid(probe), \
+                    "header-only stub artifact no longer counts as valid"
+                probe.write_bytes(b"REGEDIT4\n[HKEY_LOCAL_MACHINE\\SOFTWARE]\n")
+                assert _reg_export_looks_valid(probe), \
+                    "REGEDIT4 artifact no longer counts as valid"
+                probe.write_bytes(garbage)
+                assert not _reg_export_looks_valid(probe), \
+                    "garbage content counted as a valid .reg export"
+                probe.write_bytes(truncated_utf16)
+                assert not _reg_export_looks_valid(probe), \
+                    "truncated export counted as a valid .reg export"
+                probe.write_bytes(valid_utf16)
+                assert _reg_export_looks_valid(probe), \
+                    "genuine UTF-16 export not counted as valid"
+
+                for label, payload in (("garbage", garbage),
+                                       ("truncated", truncated_utf16)):
+                    globals()["_registry_backup_done"] = False
+                    globals()["run_cmd"] = make_run_cmd(payload)
+                    assert backup_registry_keys(logger) is False, \
+                        f"{label} .reg content latched the backup gate"
+                    assert not globals()["_registry_backup_done"], \
+                        f"{label} .reg content set the backup latch"
+                    leftovers = list(backup_dir.glob("*.reg"))
+                    assert not leftovers, \
+                        f"{label} .reg artifacts left behind: {leftovers}"
+                warnings = [m for level, m in logger.messages
+                            if level == "warning"]
+                assert any("no non-empty .reg artifacts" in m
+                           for m in warnings), \
+                    f"invalid content did not surface the artifact warning: {warnings}"
+
+                globals()["_registry_backup_done"] = False
+                export_calls.clear()
+                globals()["run_cmd"] = make_run_cmd(valid_utf16)
+                assert backup_registry_keys(logger) is True, \
+                    "genuine exports did not establish the backup"
+                assert globals()["_registry_backup_done"], \
+                    "genuine exports did not latch"
+                completed_calls = len(export_calls)
+                backup_registry_keys(logger)
+                assert len(export_calls) == completed_calls, \
+                    "latched backup re-ran exports"
+            finally:
+                globals()["run_cmd"] = orig_run_cmd
+                globals()["_registry_backup_done"] = orig_done
+                if orig_programdata is None:
+                    os.environ.pop("PROGRAMDATA", None)
+                else:
+                    os.environ["PROGRAMDATA"] = orig_programdata
+
+    check("T21: BackupRegistry rejects non-.reg and truncated artifacts",
+          t_backup_registry_rejects_invalid_reg_content)
 
     print()
     passed = 0
