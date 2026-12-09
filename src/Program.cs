@@ -5377,7 +5377,6 @@ public static class RegistryGuard
         // Microsoft Pay (dead), Windows Insider, Mixed Reality, AllJoyn,
         // smart card triad
         "WalletService", "wisvc",
-        "lmhosts",
         "SharedRealitySvc", "perceptionsimulation", "Spectrum",
         // Mixed Reality OpenXR runtime — dead stack once VR/MR
         // unused (Trachti/windows-debloat Balanced tier)
