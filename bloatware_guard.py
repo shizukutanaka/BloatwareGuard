@@ -5640,15 +5640,26 @@ def run_scan(config: dict, logger: logging.Logger, dry_run: bool = False) -> int
 
 # ─── Service Mode ────────────────────────────────────────────────────────────
 
+# .NET 8 Task.Delay(TimeSpan) and Timer(TimeSpan) accept at most
+# 0xfffffffe milliseconds (UInt32.MaxValue - 1). The largest whole-second
+# interval inside that schedulable range is floor(0xfffffffe / 1000).
+MAX_SCAN_INTERVAL_SECONDS = 0xFFFF_FFFE // 1000
+
+
 def _scan_interval_value(value) -> int:
     """Coerce a JSON numeric scan interval without silent truncation."""
     if isinstance(value, bool):
         raise ValueError(f"not an integer scan interval: {value!r}")
     if isinstance(value, int):
-        return value
-    if isinstance(value, float) and math.isfinite(value) and value.is_integer():
-        return int(value)
-    raise ValueError(f"not an integer scan interval: {value!r}")
+        interval = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        interval = int(value)
+    else:
+        raise ValueError(f"not an integer scan interval: {value!r}")
+    if interval > MAX_SCAN_INTERVAL_SECONDS:
+        raise ValueError(
+            f"scan interval exceeds {MAX_SCAN_INTERVAL_SECONDS}s maximum: {value!r}")
+    return interval
 
 
 def run_service(config: dict, logger: logging.Logger):
@@ -6577,6 +6588,95 @@ def run_self_test() -> int:
             f"missing invalid-interval warning: {warnings}"
 
     check("T16: ScanIntervalSeconds invalid fallback", t_scan_interval_invalid_fallback)
+
+    def t_scan_interval_upper_bound():
+        assert MAX_SCAN_INTERVAL_SECONDS == 0xFFFFFFFE // 1000
+        assert _scan_interval_value(MAX_SCAN_INTERVAL_SECONDS) == \
+            MAX_SCAN_INTERVAL_SECONDS
+        assert _scan_interval_value(float(MAX_SCAN_INTERVAL_SECONDS)) == \
+            MAX_SCAN_INTERVAL_SECONDS
+        for too_large in (MAX_SCAN_INTERVAL_SECONDS + 1,
+                          float(MAX_SCAN_INTERVAL_SECONDS + 1),
+                          2**31 - 1, 2**31, 10**20):
+            try:
+                _scan_interval_value(too_large)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError(
+                    f"over-limit scan interval accepted: {too_large!r}")
+
+        class ServiceLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+            def error(self, msg):
+                self.messages.append(("error", msg))
+
+        class StopService(Exception):
+            pass
+
+        def probe_sleep_interval(raw_interval):
+            cfg = {
+                "ScanIntervalSeconds": raw_interval,
+                "DryRun": True,
+                "Blacklist": [],
+                "Whitelist": [],
+                "Prevention": {"ReinstallMonitor": False},
+            }
+            logger = ServiceLogger()
+            scan_calls = []
+            sleep_intervals = []
+            orig_run_scan = globals()["run_scan"]
+            orig_sleep = time.sleep
+
+            def fake_scan(config, logger, dry_run=False):
+                scan_calls.append(dry_run)
+
+            def fake_sleep(seconds):
+                sleep_intervals.append(seconds)
+                raise StopService()
+
+            globals()["run_scan"] = fake_scan
+            time.sleep = fake_sleep
+            try:
+                try:
+                    run_service(cfg, logger)
+                except StopService:
+                    pass
+                else:
+                    raise AssertionError("service loop did not reach sleep")
+            finally:
+                globals()["run_scan"] = orig_run_scan
+                time.sleep = orig_sleep
+            assert scan_calls == [True], \
+                f"scan did not run in dry-run mode: {scan_calls}"
+            return logger.messages, sleep_intervals
+
+        boundary_messages, boundary_sleeps = \
+            probe_sleep_interval(MAX_SCAN_INTERVAL_SECONDS)
+        assert boundary_sleeps == [MAX_SCAN_INTERVAL_SECONDS], \
+            f"boundary interval did not survive: {boundary_sleeps}"
+        boundary_warnings = [m for level, m in boundary_messages if level == "warning"]
+        assert not any("300s default" in m for m in boundary_warnings), \
+            f"boundary interval fell back to default: {boundary_warnings}"
+
+        over_messages, over_sleeps = \
+            probe_sleep_interval(MAX_SCAN_INTERVAL_SECONDS + 1)
+        assert over_sleeps == [300], \
+            f"over-limit interval did not fall back to 300s: {over_sleeps}"
+        over_warnings = [m for level, m in over_messages if level == "warning"]
+        assert any("ScanIntervalSeconds" in m and "300s default" in m
+                   for m in over_warnings), \
+            f"missing over-limit warning: {over_warnings}"
+
+    check("T17: ScanIntervalSeconds upper bound", t_scan_interval_upper_bound)
 
     print()
     passed = 0
