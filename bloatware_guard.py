@@ -429,6 +429,23 @@ def load_config(path: Path) -> dict:
     if "DryRun" in config and not isinstance(config["DryRun"], bool):
         raise ValueError(
             f"config 'DryRun' must be a JSON boolean, got {type(config['DryRun']).__name__}")
+    # String scalar guards: a non-string LogFilePath slips through here and
+    # detonates `Path(config.get("LogFilePath", ...))` in main with a raw
+    # TypeError traceback; a non-string BackupDirectory does the same inside
+    # record_removal/run_restore. A blank LogFilePath is worse — Path("")
+    # resolves to "." so setup_logging quietly degrades to console-only and
+    # the file log silently disappears. BackupDirectory "" stays accepted:
+    # `config.get(...) or default` and C#'s IsNullOrEmpty both already mean
+    # "use the default". C# dies loudly on non-strings during typed
+    # deserialization — parity.
+    if "LogFilePath" in config and not (
+            isinstance(config["LogFilePath"], str)
+            and config["LogFilePath"].strip()):
+        raise ValueError(
+            f"config 'LogFilePath' must be a non-empty JSON string, got {type(config['LogFilePath']).__name__}")
+    if "BackupDirectory" in config and not isinstance(config["BackupDirectory"], str):
+        raise ValueError(
+            f"config 'BackupDirectory' must be a JSON string, got {type(config['BackupDirectory']).__name__}")
     prevention = config.get("Prevention")
     if isinstance(prevention, dict):
         for key, value in prevention.items():
@@ -7229,6 +7246,46 @@ def run_self_test() -> int:
 
     check("T21: BackupRegistry rejects non-.reg and truncated artifacts",
           t_backup_registry_rejects_invalid_reg_content)
+
+    def t_config_string_scalar_guards():
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "config.json"
+            bad_shapes = {
+                "LogFilePath int": {"LogFilePath": 123},
+                "LogFilePath list": {"LogFilePath": ["a.log"]},
+                "LogFilePath dict": {"LogFilePath": {"p": "a.log"}},
+                "LogFilePath bool": {"LogFilePath": True},
+                "LogFilePath empty": {"LogFilePath": ""},
+                "LogFilePath whitespace": {"LogFilePath": "   "},
+                "BackupDirectory int": {"BackupDirectory": 123},
+                "BackupDirectory list": {"BackupDirectory": ["d"]},
+                "BackupDirectory dict": {"BackupDirectory": {"d": "x"}},
+                "BackupDirectory bool": {"BackupDirectory": False},
+            }
+            for label, cfg in bad_shapes.items():
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                try:
+                    load_config(path)
+                except ValueError:
+                    pass
+                else:
+                    raise AssertionError(f"load_config accepted bad shape: {label}")
+            good_shapes = {
+                "LogFilePath string": {"LogFilePath": "x\\guard.log"},
+                "BackupDirectory string": {"BackupDirectory": "x\\backups"},
+                # "" keeps the established "use default" semantics
+                "BackupDirectory empty": {"BackupDirectory": ""},
+                "keys absent": {},
+            }
+            for label, cfg in good_shapes.items():
+                path.write_text(json.dumps(cfg), encoding="utf-8")
+                try:
+                    load_config(path)
+                except ValueError as e:
+                    raise AssertionError(f"load_config rejected good shape: {label}: {e}")
+
+    check("T22: config string scalar guards (LogFilePath/BackupDirectory)",
+          t_config_string_scalar_guards)
 
     print()
     passed = 0
