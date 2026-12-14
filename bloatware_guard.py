@@ -537,6 +537,11 @@ def is_target_package(pkg_name: str, blacklist: List[str], whitelist: List[str])
     return any(entry and entry.strip() and entry.lower() in name for entry in blacklist)
 
 
+def _str_field(row: Dict, key: str) -> str:
+    value = row.get(key, "")
+    return value if isinstance(value, str) else ""
+
+
 def get_blacklisted_packages(blacklist: List[str], whitelist: List[str]) -> List[Tuple[str, str, str]]:
     """Public 3-tuple view (PackageFamilyName, Name, InstallPath) — kept for
     external callers (CI verification snippet unpacks 3 fields). The scan path
@@ -582,10 +587,10 @@ def _enum_blacklisted_packages(blacklist: List[str], whitelist: List[str]) -> Li
         for pkg in rows:
             if not isinstance(pkg, dict):
                 continue
-            family = pkg.get("PackageFamilyName", "")
-            name = pkg.get("Name", "")
-            install_path = pkg.get("InstallPath", "")  # None for SystemApps
-            full_name = pkg.get("PackageFullName", "")
+            family = _str_field(pkg, "PackageFamilyName")
+            name = _str_field(pkg, "Name")
+            install_path = _str_field(pkg, "InstallPath")  # None for SystemApps
+            full_name = _str_field(pkg, "PackageFullName")
             is_framework = bool(pkg.get("IsFramework"))
             key = full_name or family
             if key in seen:
@@ -622,8 +627,8 @@ def get_blacklisted_provisioned(blacklist: List[str], whitelist: List[str]) -> L
         for pkg in rows:
             if not isinstance(pkg, dict):
                 continue
-            display = pkg.get("DisplayName", "")
-            package_name = pkg.get("PackageName", "")
+            display = _str_field(pkg, "DisplayName")
+            package_name = _str_field(pkg, "PackageName")
             if package_name and is_target_package(display, blacklist, whitelist):
                 results.append((display, package_name))
     except (json.JSONDecodeError, TypeError):
@@ -5257,8 +5262,8 @@ def disable_oem_scheduled_tasks(logger: logging.Logger):
             if not isinstance(task, dict):
                 continue
             row_count += 1
-            name = task.get("TaskName", "")
-            path = task.get("TaskPath", "\\")
+            name = _str_field(task, "TaskName")
+            path = _str_field(task, "TaskPath") or "\\"
             if not name:
                 continue
             full_path = path.rstrip("\\") + "\\" + name
@@ -7286,6 +7291,89 @@ def run_self_test() -> int:
 
     check("T22: config string scalar guards (LogFilePath/BackupDirectory)",
           t_config_string_scalar_guards)
+
+    def t_powershell_json_string_field_guards():
+        orig_run_powershell = globals()["run_powershell"]
+        orig_run_cmd = globals()["run_cmd"]
+        try:
+            enum_rows = json.dumps([
+                {"PackageFamilyName": "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe",
+                 "Name": 123,
+                 "InstallPath": {"bad": True},
+                 "PackageFullName": 123,
+                 "IsFramework": False},
+                {"PackageFamilyName": 123,
+                 "Name": "BrokenFamily",
+                 "InstallPath": "C:\\broken",
+                 "PackageFullName": "broken-full",
+                 "IsFramework": False},
+                {"PackageFamilyName": "Microsoft.XboxApp_8wekyb3d8bbwe",
+                 "Name": "Microsoft.XboxApp",
+                 "InstallPath": "C:\\Program Files\\WindowsApps\\xboxapp",
+                 "PackageFullName": "Microsoft.XboxApp_1.0_x64__8wekyb3d8bbwe",
+                 "IsFramework": False},
+            ])
+            globals()["run_powershell"] = \
+                lambda cmd, timeout=60: (enum_rows, "", 0)
+            enum = _enum_blacklisted_packages(["Microsoft.Xbox"], [])
+            assert len(enum) == 2, f"enum did not continue past bad fields: {enum}"
+            assert enum[0] == ("Microsoft.XboxGamingOverlay_8wekyb3d8bbwe",
+                               "", "", "", False), \
+                f"non-string appx fields were not emptied: {enum[0]}"
+            assert enum[1][0] == "Microsoft.XboxApp_8wekyb3d8bbwe" and \
+                enum[1][3] == "Microsoft.XboxApp_1.0_x64__8wekyb3d8bbwe", \
+                f"normal appx row missing after bad rows: {enum}"
+
+            provisioned_rows = json.dumps([
+                {"DisplayName": 123,
+                 "PackageName": "broken-provisioned"},
+                {"DisplayName": "Microsoft.XboxGamingOverlay",
+                 "PackageName": 123},
+                {"DisplayName": "Microsoft.XboxGamingOverlay",
+                 "PackageName": "Microsoft.XboxGamingOverlay_1.0_x64__8wekyb3d8bbwe"},
+            ])
+            globals()["run_powershell"] = \
+                lambda cmd, timeout=60: (provisioned_rows, "", 0)
+            provisioned = get_blacklisted_provisioned(["Microsoft.Xbox"], [])
+            assert provisioned == [
+                ("Microsoft.XboxGamingOverlay",
+                 "Microsoft.XboxGamingOverlay_1.0_x64__8wekyb3d8bbwe")], \
+                f"provisioned scan did not keep the normal row: {provisioned}"
+
+            class TaskLogger:
+                def __init__(self):
+                    self.messages = []
+
+                def info(self, msg):
+                    self.messages.append(("info", msg))
+
+                def warning(self, msg):
+                    self.messages.append(("warning", msg))
+
+            task_rows = json.dumps([
+                {"TaskName": 123, "TaskPath": "\\OEM\\", "State": "Ready"},
+                {"TaskName": "DellPathBad", "TaskPath": 123, "State": "Ready"},
+                {"TaskName": "DellGood", "TaskPath": "\\OEM\\", "State": "Ready"},
+            ])
+            task_calls = []
+
+            def fake_run_cmd(args, timeout=30):
+                task_calls.append(args)
+                return "", 0
+
+            globals()["run_powershell"] = \
+                lambda cmd, timeout=60: (task_rows, "", 0)
+            globals()["run_cmd"] = fake_run_cmd
+            disable_oem_scheduled_tasks(TaskLogger())
+            task_paths = [call[3] for call in task_calls]
+            assert task_paths == ["\\DellPathBad", "\\OEM\\DellGood"], \
+                f"task scan did not continue with normal rows: {task_paths}"
+        finally:
+            globals()["run_powershell"] = orig_run_powershell
+            globals()["run_cmd"] = orig_run_cmd
+
+    check("T23: PowerShell JSON string field guards",
+          t_powershell_json_string_field_guards)
 
     print()
     passed = 0
