@@ -542,6 +542,10 @@ def _str_field(row: Dict, key: str) -> str:
     return value if isinstance(value, str) else ""
 
 
+def _bool_field(row: Dict, key: str) -> bool:
+    return row.get(key) is True
+
+
 def get_blacklisted_packages(blacklist: List[str], whitelist: List[str]) -> List[Tuple[str, str, str]]:
     """Public 3-tuple view (PackageFamilyName, Name, InstallPath) — kept for
     external callers (CI verification snippet unpacks 3 fields). The scan path
@@ -591,7 +595,7 @@ def _enum_blacklisted_packages(blacklist: List[str], whitelist: List[str]) -> Li
             name = _str_field(pkg, "Name")
             install_path = _str_field(pkg, "InstallPath")  # None for SystemApps
             full_name = _str_field(pkg, "PackageFullName")
-            is_framework = bool(pkg.get("IsFramework"))
+            is_framework = _bool_field(pkg, "IsFramework")
             key = full_name or family
             if key in seen:
                 continue
@@ -7374,6 +7378,76 @@ def run_self_test() -> int:
 
     check("T23: PowerShell JSON string field guards",
           t_powershell_json_string_field_guards)
+
+    def t_powershell_json_isframework_bool_guard():
+        orig_run_powershell = globals()["run_powershell"]
+        try:
+            rows = [
+                {"PackageFamilyName": "Microsoft.XboxStrFalse_8wekyb3d8bbwe",
+                 "Name": "Microsoft.XboxStrFalse",
+                 "InstallPath": "C:/Program Files/WindowsApps/strfalse",
+                 "PackageFullName": "Microsoft.XboxStrFalse_1.0_x64__8wekyb3d8bbwe",
+                 "IsFramework": "false"},
+                {"PackageFamilyName": "Microsoft.XboxStrTrue_8wekyb3d8bbwe",
+                 "Name": "Microsoft.XboxStrTrue",
+                 "InstallPath": "C:/Program Files/WindowsApps/strtrue",
+                 "PackageFullName": "Microsoft.XboxStrTrue_1.0_x64__8wekyb3d8bbwe",
+                 "IsFramework": "true"},
+                {"PackageFamilyName": "Microsoft.XboxNumOne_8wekyb3d8bbwe",
+                 "Name": "Microsoft.XboxNumOne",
+                 "InstallPath": "C:/Program Files/WindowsApps/numone",
+                 "PackageFullName": "Microsoft.XboxNumOne_1.0_x64__8wekyb3d8bbwe",
+                 "IsFramework": 1},
+                {"PackageFamilyName": "Microsoft.XboxTrue_8wekyb3d8bbwe",
+                 "Name": "Microsoft.XboxTrue",
+                 "InstallPath": "C:/Program Files/WindowsApps/true",
+                 "PackageFullName": "Microsoft.XboxTrue_1.0_x64__8wekyb3d8bbwe",
+                 "IsFramework": True},
+                {"PackageFamilyName": "Microsoft.XboxFalse_8wekyb3d8bbwe",
+                 "Name": "Microsoft.XboxFalse",
+                 "InstallPath": "C:/Program Files/WindowsApps/false",
+                 "PackageFullName": "Microsoft.XboxFalse_1.0_x64__8wekyb3d8bbwe",
+                 "IsFramework": False},
+                {"PackageFamilyName": "Microsoft.XboxMissing_8wekyb3d8bbwe",
+                 "Name": "Microsoft.XboxMissing",
+                 "InstallPath": "C:/Program Files/WindowsApps/missing",
+                 "PackageFullName": "Microsoft.XboxMissing_1.0_x64__8wekyb3d8bbwe"},
+            ]
+            globals()["run_powershell"] = \
+                lambda cmd, timeout=60: (json.dumps(rows), "", 0)
+            enum = _enum_blacklisted_packages(["Microsoft.Xbox"], [])
+            assert len(enum) == len(rows), f"enum dropped rows: {enum}"
+            flags = {row[3]: row[4] for row in enum}
+            expected_flags = {
+                "Microsoft.XboxStrFalse_1.0_x64__8wekyb3d8bbwe": False,
+                "Microsoft.XboxStrTrue_1.0_x64__8wekyb3d8bbwe": False,
+                "Microsoft.XboxNumOne_1.0_x64__8wekyb3d8bbwe": False,
+                "Microsoft.XboxTrue_1.0_x64__8wekyb3d8bbwe": True,
+                "Microsoft.XboxFalse_1.0_x64__8wekyb3d8bbwe": False,
+                "Microsoft.XboxMissing_1.0_x64__8wekyb3d8bbwe": False,
+            }
+            assert flags == expected_flags, \
+                f"IsFramework flags do not match JSON-true-only semantics: {flags}"
+
+            public_rows = get_blacklisted_packages(["Microsoft.Xbox"], [])
+            public_names = {row[0] for row in public_rows}
+            assert "Microsoft.XboxStrFalse_8wekyb3d8bbwe" in public_names, \
+                f"string false row left removal/public list: {public_rows}"
+            assert "Microsoft.XboxStrTrue_8wekyb3d8bbwe" in public_names, \
+                f"string true row became framework: {public_rows}"
+            assert "Microsoft.XboxNumOne_8wekyb3d8bbwe" in public_names, \
+                f"numeric one row became framework: {public_rows}"
+            assert "Microsoft.XboxTrue_8wekyb3d8bbwe" not in public_names, \
+                f"real true row lost framework protection: {public_rows}"
+            assert "Microsoft.XboxFalse_8wekyb3d8bbwe" in public_names, \
+                f"real false row changed behavior: {public_rows}"
+            assert "Microsoft.XboxMissing_8wekyb3d8bbwe" in public_names, \
+                f"missing IsFramework row changed behavior: {public_rows}"
+        finally:
+            globals()["run_powershell"] = orig_run_powershell
+
+    check("T24: PowerShell JSON IsFramework bool guard",
+          t_powershell_json_isframework_bool_guard)
 
     print()
     passed = 0
