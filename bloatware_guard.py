@@ -7470,13 +7470,12 @@ def run_self_test() -> int:
             class RestoreLogger:
                 def __init__(self):
                     self.infos = []
-                    self.warnings = []
 
                 def info(self, msg):
                     self.infos.append(msg)
 
                 def warning(self, msg):
-                    self.warnings.append(msg)
+                    pass
 
             logger = RestoreLogger()
             try:
