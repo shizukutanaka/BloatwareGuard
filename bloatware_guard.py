@@ -701,7 +701,7 @@ def run_restore(config: dict, logger: logging.Logger) -> int:
 
     restored = 0
     manual = 0
-    for line in ledger.read_text(encoding="utf-8").splitlines():
+    for line in ledger.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             entry = json.loads(line)
         except json.JSONDecodeError:
@@ -7448,6 +7448,50 @@ def run_self_test() -> int:
 
     check("T24: PowerShell JSON IsFramework bool guard",
           t_powershell_json_isframework_bool_guard)
+
+    def t_restore_ledger_invalid_utf8_line():
+        with tempfile.TemporaryDirectory() as td:
+            ledger = Path(td) / "removed-packages.jsonl"
+            good_entries = [
+                {"kind": "appx", "name": "Microsoft.XboxGamingOverlay",
+                 "family": "fam1", "full_name": "full1"},
+                {"kind": "appx", "name": "Microsoft.XboxGamingOverlay2",
+                 "family": "fam2", "full_name": "full2"},
+            ]
+            ledger.write_bytes(
+                (json.dumps(good_entries[0]) + "\n").encode("utf-8")
+                + b"\xff\n"
+                + (json.dumps(good_entries[1]) + "\n").encode("utf-8"))
+
+            calls = []
+            orig_reregister = globals()["_reregister_appx"]
+            globals()["_reregister_appx"] = lambda name: calls.append(name) or 0
+
+            class RestoreLogger:
+                def __init__(self):
+                    self.infos = []
+                    self.warnings = []
+
+                def info(self, msg):
+                    self.infos.append(msg)
+
+                def warning(self, msg):
+                    self.warnings.append(msg)
+
+            logger = RestoreLogger()
+            try:
+                rc = run_restore({"BackupDirectory": td}, logger)
+            finally:
+                globals()["_reregister_appx"] = orig_reregister
+
+            assert rc == 0, f"run_restore returned {rc}"
+            assert calls == ["Microsoft.XboxGamingOverlay", "Microsoft.XboxGamingOverlay2"], \
+                f"normal ledger rows were not both restored: {calls}"
+            assert any("2 restored, 0 need manual" in msg for msg in logger.infos), \
+                f"restore summary missing or wrong: {logger.infos}"
+
+    check("T25: Restore ledger invalid UTF-8 line guard",
+          t_restore_ledger_invalid_utf8_line)
 
     print()
     passed = 0
