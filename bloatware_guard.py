@@ -922,7 +922,14 @@ def get_blacklisted_win32(blacklist, whitelist):
                     with winreg.OpenKey(key, sub) as sk:
                         display = winreg.QueryValueEx(sk, "DisplayName")[0]
                         uninstall = winreg.QueryValueEx(sk, "UninstallString")[0]
-                        if not display or not uninstall:
+                        # Registry values are type-carrying. A wrong-typed
+                        # DisplayName/UninstallString is malformed input, not
+                        # a string to coerce — C# treats it as absent; doing
+                        # the same keeps one corrupt entry from crashing the
+                        # whole scan or being reinterpreted as a different value.
+                        if (not isinstance(display, str)
+                                or not isinstance(uninstall, str)
+                                or not display or not uninstall):
                             continue
                         try:
                             if winreg.QueryValueEx(sk, "SystemComponent")[0] == 1:
@@ -930,7 +937,8 @@ def get_blacklisted_win32(blacklist, whitelist):
                         except OSError:
                             pass
                         try:
-                            quiet = winreg.QueryValueEx(sk, "QuietUninstallString")[0] or ""
+                            quiet_raw = winreg.QueryValueEx(sk, "QuietUninstallString")[0]
+                            quiet = quiet_raw if isinstance(quiet_raw, str) else ""
                         except OSError:
                             quiet = ""
                         if not is_target_package(
@@ -4455,7 +4463,14 @@ def apply_remove_default_store_packages(family_names, logger: logging.Logger) ->
         # Merge with existing entries — a family removed in an earlier scan
         # must stay listed or new users get it re-provisioned.
         try:
-            prior = list(winreg.QueryValueEx(key, "DynamicRemovalList")[0])
+            prior_raw = winreg.QueryValueEx(key, "DynamicRemovalList")[0]
+            # Documented type is REG_MULTI_SZ. If the value is a plain string
+            # (or any other wrong type), list(...) would silently reinterpret
+            # it — including decomposition into one-character family names —
+            # while C# treats it as absent. Wrong types must not become
+            # different package policy entries.
+            prior = ([p for p in prior_raw if isinstance(p, str)]
+                     if isinstance(prior_raw, (list, tuple)) else [])
         except OSError:
             prior = []
         # Migrate any names an older build recorded in the non-standard
@@ -4463,10 +4478,12 @@ def apply_remove_default_store_packages(family_names, logger: logging.Logger) ->
         try:
             legacy_raw = winreg.QueryValueEx(key, "PackageList")[0]
             if isinstance(legacy_raw, (list, tuple)):
-                legacy = list(legacy_raw)
-            else:
-                legacy = [p for p in re.split(r"[;,\r\n]+", str(legacy_raw))
+                legacy = [p for p in legacy_raw if isinstance(p, str)]
+            elif isinstance(legacy_raw, str):
+                legacy = [p for p in re.split(r"[;,\r\n]+", legacy_raw)
                           if p.strip()]
+            else:
+                legacy = []
         except OSError:
             legacy = []
         # Case-insensitive dedup (family names are case-insensitive in Appx
@@ -5817,13 +5834,14 @@ def run_service(config: dict, logger: logging.Logger):
                 current_installed = set(installed_map)
                 # Win32 display names — OEMs re-push these via their updaters,
                 # so the monitor must watch the non-Appx channel too
-                try:
-                    current_win32 = {
-                        (d, u, q, uh) for d, u, q, uh
-                        in get_blacklisted_win32(blacklist, whitelist)
-                    }
-                except Exception:
-                    current_win32 = set()
+                # A failed enumeration propagates to the scan-loop error
+                # boundary instead of becoming an empty snapshot. Treating
+                # failure as "no Win32 bloat" would erase the baseline and make
+                # every still-installed entry look newly reinstalled next cycle.
+                current_win32 = {
+                    (d, u, q, uh) for d, u, q, uh
+                    in get_blacklisted_win32(blacklist, whitelist)
+                }
 
                 if not first_scan:
                     for display_name in current_provisioned - seen_provisioned:
@@ -7491,6 +7509,252 @@ def run_self_test() -> int:
 
     check("T25: Restore ledger invalid UTF-8 line guard",
           t_restore_ledger_invalid_utf8_line)
+
+    def t_win32_registry_field_type_guards():
+        import types
+
+        uninstall_root = {
+            "Good": {
+                "DisplayName": "SupportAssist",
+                "UninstallString": "msiexec.exe /x{11111111-1111-1111-1111-111111111111}",
+                "QuietUninstallString": "",
+            },
+            "BadDisplay": {
+                "DisplayName": 123,
+                "UninstallString": "msiexec.exe /x{22222222-2222-2222-2222-222222222222}",
+            },
+            "BadUninstall": {
+                "DisplayName": "HP Support Assistant",
+                "UninstallString": 456,
+            },
+            "BadQuiet": {
+                "DisplayName": "MyASUS",
+                "UninstallString": "msiexec.exe /x{33333333-3333-3333-3333-333333333333}",
+                "QuietUninstallString": 789,
+            },
+        }
+
+        class FakeKey:
+            def __init__(self, values):
+                self.values = values
+
+            def Close(self):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        fake = types.SimpleNamespace(
+            HKEY_LOCAL_MACHINE="HKLM",
+            HKEY_CURRENT_USER="HKCU",
+            HKEY_USERS="HKU",
+        )
+
+        def open_key(root, path):
+            if isinstance(root, FakeKey):
+                raise OSError("subkeys are opened through the parent handle")
+            if root == fake.HKEY_LOCAL_MACHINE and path in (_UNINSTALL_PATH, _UNINSTALL_PATH32):
+                return FakeKey({"__subkeys__": uninstall_root})
+            raise OSError("missing key")
+
+        def enum_key(key, index):
+            if key == fake.HKEY_USERS:
+                raise OSError("no user hives")
+            names = list(key.values.get("__subkeys__", {}))
+            if index >= len(names):
+                raise OSError("no more keys")
+            return names[index]
+
+        def query_value(key, name):
+            if name in key.values:
+                return key.values[name], None
+            raise OSError("missing value")
+
+        def open_subkey(root, path):
+            if isinstance(root, FakeKey):
+                values = root.values.get("__subkeys__", {}).get(path)
+                if values is None:
+                    raise OSError("missing subkey")
+                return FakeKey(values)
+            return open_key(root, path)
+
+        fake.OpenKey = open_subkey
+        fake.EnumKey = enum_key
+        fake.QueryValueEx = query_value
+
+        sentinel = object()
+        old_winreg = sys.modules.get("winreg", sentinel)
+        sys.modules["winreg"] = fake
+        try:
+            rows = get_blacklisted_win32([], [])
+        finally:
+            if old_winreg is sentinel:
+                sys.modules.pop("winreg", None)
+            else:
+                sys.modules["winreg"] = old_winreg
+
+        displays = [row[0] for row in rows]
+        assert displays == ["SupportAssist", "MyASUS"], \
+            f"wrong-typed registry values were not skipped by C# parity rules: {rows}"
+        quiet_by_display = {row[0]: row[2] for row in rows}
+        assert quiet_by_display["MyASUS"] == "", \
+            f"wrong-typed QuietUninstallString was not treated as absent: {rows}"
+
+    check("T26: Win32 uninstall registry field type guards",
+          t_win32_registry_field_type_guards)
+
+    def t_dynamic_removal_list_type_guard():
+        import types
+
+        values = {"DynamicRemovalList": "Microsoft.Xbox", "PackageList": 123}
+        writes = {}
+        created = []
+
+        class FakeKey:
+            def Close(self):
+                pass
+
+        key = FakeKey()
+        fake = types.SimpleNamespace(
+            HKEY_LOCAL_MACHINE="HKLM",
+            KEY_READ=1,
+            KEY_WRITE=2,
+            REG_DWORD=4,
+            REG_MULTI_SZ=7,
+        )
+
+        def query_value(_key, name):
+            if name in values:
+                return values[name], None
+            raise OSError("missing value")
+
+        def set_value(_key, name, _reserved, _kind, value):
+            writes[name] = value
+
+        def create_key(_key, family):
+            created.append(family)
+            return FakeKey()
+
+        fake.CreateKeyEx = lambda *_args: key
+        fake.QueryValueEx = query_value
+        fake.SetValueEx = set_value
+
+        def delete_value(_key, name):
+            if name not in values:
+                raise OSError("missing value")
+            values.pop(name)
+
+        fake.DeleteValue = delete_value
+        fake.CreateKey = create_key
+        fake.CloseKey = lambda _key: None
+
+        class PolicyLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+        sentinel = object()
+        old_winreg = sys.modules.get("winreg", sentinel)
+        sys.modules["winreg"] = fake
+        try:
+            ok = apply_remove_default_store_packages(["FamGood_abc"], PolicyLogger())
+        finally:
+            if old_winreg is sentinel:
+                sys.modules.pop("winreg", None)
+            else:
+                sys.modules["winreg"] = old_winreg
+
+        assert ok, "RemoveDefaultStorePackages did not apply"
+        assert writes.get("DynamicRemovalList") == ["FamGood_abc"], \
+            f"wrong-typed DynamicRemovalList was decomposed instead of ignored: {writes}"
+        assert created == ["FamGood_abc"], \
+            f"one-character phantom package subkeys created: {created}"
+
+    check("T27: DynamicRemovalList wrong type is not decomposed",
+          t_dynamic_removal_list_type_guard)
+
+    def t_monitor_win32_enum_failure_keeps_baseline():
+        class HarnessStop(Exception):
+            pass
+
+        class ServiceLogger:
+            def __init__(self):
+                self.messages = []
+
+            def info(self, msg):
+                self.messages.append(("info", msg))
+
+            def warning(self, msg):
+                self.messages.append(("warning", msg))
+
+            def error(self, msg):
+                self.messages.append(("error", msg))
+
+        entries = [("SupportAssist", "uninstall", "", False)]
+        enum_calls = {"count": 0}
+
+        def fake_win32(_blacklist, _whitelist):
+            enum_calls["count"] += 1
+            if enum_calls["count"] == 2:
+                raise RuntimeError("registry snapshot lost")
+            return list(entries)
+
+        sleep_calls = {"count": 0}
+        orig_sleep = time.sleep
+
+        def fake_sleep(_seconds):
+            sleep_calls["count"] += 1
+            if sleep_calls["count"] >= 3:
+                raise HarnessStop()
+
+        names = [
+            "run_scan", "get_blacklisted_provisioned",
+            "_enum_blacklisted_packages", "get_blacklisted_win32",
+        ]
+        originals = {name: globals()[name] for name in names}
+        globals()["run_scan"] = lambda *_args, **_kwargs: 0
+        globals()["get_blacklisted_provisioned"] = lambda *_args: []
+        globals()["_enum_blacklisted_packages"] = lambda *_args: []
+        globals()["get_blacklisted_win32"] = fake_win32
+        time.sleep = fake_sleep
+
+        logger = ServiceLogger()
+        config = {
+            "DryRun": True,
+            "ScanIntervalSeconds": 60,
+            "Blacklist": [],
+            "Whitelist": [],
+            "Prevention": {"ReinstallMonitor": True, "BackupRegistry": False},
+        }
+        try:
+            try:
+                run_service(config, logger)
+            except HarnessStop:
+                pass
+        finally:
+            time.sleep = orig_sleep
+            for name, value in originals.items():
+                globals()[name] = value
+
+        reinstall_warnings = [msg for level, msg in logger.messages
+                              if level == "warning" and "RE-INSTALLED Win32" in msg]
+        scan_errors = [msg for level, msg in logger.messages
+                       if level == "error" and "registry snapshot lost" in msg]
+        assert not reinstall_warnings, \
+            f"a failed Win32 enumeration silently emptied the monitor baseline: {reinstall_warnings}"
+        assert scan_errors, \
+            f"a failed Win32 enumeration never surfaced as a scan error: {logger.messages}"
+
+    check("T28: monitor Win32 enumeration failure keeps baseline",
+          t_monitor_win32_enum_failure_keeps_baseline)
 
     print()
     passed = 0

@@ -705,45 +705,83 @@ public static class ConfigLoader
 
 // ─── Appx Package Manager ────────────────────────────────────────────────────
 
+internal static class JsonRow
+{
+    /// <summary>Read a string property from a JSON row. Missing, non-object,
+    /// null, numeric and boolean values all mean "absent" — never coerce them
+    /// into a different string (Python _str_field parity).</summary>
+    internal static string StringField(JsonElement row, string key)
+    {
+        return row.ValueKind == JsonValueKind.Object &&
+            row.TryGetProperty(key, out var value) &&
+            value.ValueKind == JsonValueKind.String
+            ? value.GetString() ?? ""
+            : "";
+    }
+}
+
 public static class AppxManager
 {
     /// <summary>Get all installed AppxPackages whose FamilyName matches any blacklist entry</summary>
     public static List<(string PackageFamilyName, string DisplayName, string PackageFullName, bool IsFramework, string? InstallPath)> GetBlacklistedPackages(
         List<string> blacklist, List<string> whitelist)
     {
-        var results = new List<(string, string, string, bool, string?)>();
         var pattern = string.Join("|",
             blacklist.Where(b => !string.IsNullOrWhiteSpace(b)).Select(Regex.Escape));
         if (pattern.Length == 0)
-            return results;  // empty pattern would -match every package
+            return new List<(string, string, string, bool, string?)>();  // empty pattern would -match every package
 
         // -AllUsers catches packages installed for other profiles (requires admin —
         // non-admin gets an error, so fall back to the current-user scope).
         var output = RunPackageQuery(pattern, allUsers: true);
         if (string.IsNullOrWhiteSpace(output))
             output = RunPackageQuery(pattern, allUsers: false);
+        return ParseBlacklistedPackages(output, blacklist, whitelist);
+    }
 
+    internal static bool IsTargetPackage(string packageName, List<string> blacklist, List<string> whitelist)
+    {
+        if (whitelist.Any(w => !string.IsNullOrWhiteSpace(w) &&
+                packageName.Contains(w, StringComparison.OrdinalIgnoreCase)))
+            return false;
+        return blacklist.Any(b => !string.IsNullOrWhiteSpace(b) &&
+            packageName.Contains(b, StringComparison.OrdinalIgnoreCase));
+    }
+
+    internal static List<(string PackageFamilyName, string DisplayName, string PackageFullName, bool IsFramework, string? InstallPath)> ParseBlacklistedPackages(
+        string output, List<string> blacklist, List<string> whitelist)
+    {
+        var results = new List<(string, string, string, bool, string?)>();
         // -AllUsers returns one row per user — dedupe by PackageFullName
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
         try
         {
-            var doc = JsonDocument.Parse(output.Trim());
-            var elements = doc.RootElement.ValueKind == JsonValueKind.Array
-                ? doc.RootElement.EnumerateArray().ToList()
-                : new List<JsonElement> { doc.RootElement };
-            foreach (var el in elements)
+            using var doc = JsonDocument.Parse(output.Trim());
+            var rows = new List<JsonElement>();
+            if (doc.RootElement.ValueKind == JsonValueKind.Array)
+                rows.AddRange(doc.RootElement.EnumerateArray());
+            else if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                rows.Add(doc.RootElement);
+
+            foreach (var row in rows)
             {
-                var family = el.GetProperty("PackageFamilyName").GetString() ?? "";
-                var name = el.GetProperty("Name").GetString() ?? "";
-                var fullName = el.GetProperty("PackageFullName").GetString() ?? "";
-                var isFw = el.TryGetProperty("IsFramework", out var fw) && fw.ValueKind == JsonValueKind.True;
-                var installPath = el.TryGetProperty("InstallPath", out var ip) ? ip.GetString() : null;
+                if (row.ValueKind != JsonValueKind.Object)
+                    continue;
+                var family = JsonRow.StringField(row, "PackageFamilyName");
+                var name = JsonRow.StringField(row, "Name");
+                var fullName = JsonRow.StringField(row, "PackageFullName");
+                var isFw = row.TryGetProperty("IsFramework", out var fw) && fw.ValueKind == JsonValueKind.True;
+                var installPath = row.TryGetProperty("InstallPath", out var ip) &&
+                    ip.ValueKind == JsonValueKind.String
+                    ? ip.GetString()
+                    : null;
                 // Dedupe key falls back to family when the full name is
                 // empty — otherwise every full-name-less row collapses
                 // into one seen entry (Python parity).
-                if (!IsWhitelisted(family, whitelist) &&
-                    seen.Add(fullName.Length > 0 ? fullName : family))
+                if (!IsTargetPackage(family, blacklist, whitelist))
+                    continue;
+                if (seen.Add(fullName.Length > 0 ? fullName : family))
                     results.Add((family, name, fullName, isFw, installPath));
             }
         }
@@ -839,11 +877,10 @@ public static class AppxManager
     public static List<(string DisplayName, string PackageName)> GetBlacklistedProvisionedPackagePairs(
         List<string> blacklist, List<string> whitelist)
     {
-        var results = new List<(string, string)>();
         var pattern = string.Join("|",
             blacklist.Where(b => !string.IsNullOrWhiteSpace(b)).Select(Regex.Escape));
         if (pattern.Length == 0)
-            return results;  // empty pattern would -match every package
+            return new List<(string, string)>();  // empty pattern would -match every package
 
         // Match DisplayName (the stable product name the blacklist was written
         // against — Python parity) and return PackageName for removal.
@@ -857,26 +894,32 @@ public static class AppxManager
         };
 
         var output = Proc.Capture(psi, 120000).Stdout;
+        return ParseBlacklistedProvisionedPackagePairs(output, blacklist, whitelist);
+    }
+
+    internal static List<(string DisplayName, string PackageName)> ParseBlacklistedProvisionedPackagePairs(
+        string output, List<string> blacklist, List<string> whitelist)
+    {
+        var results = new List<(string, string)>();
 
         try
         {
-            void AddIfNotWhitelisted(JsonElement el)
-            {
-                var pkg = el.GetProperty("PackageName").GetString() ?? "";
-                var display = el.GetProperty("DisplayName").GetString() ?? "";
-                if (!string.IsNullOrEmpty(pkg) && !IsWhitelisted(display, whitelist))
-                    results.Add((display, pkg));
-            }
-
-            var doc = JsonDocument.Parse(output.Trim());
+            using var doc = JsonDocument.Parse(output.Trim());
+            var rows = new List<JsonElement>();
             if (doc.RootElement.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var el in doc.RootElement.EnumerateArray())
-                    AddIfNotWhitelisted(el);
-            }
+                rows.AddRange(doc.RootElement.EnumerateArray());
             else if (doc.RootElement.ValueKind == JsonValueKind.Object)
+                rows.Add(doc.RootElement);
+
+            foreach (var row in rows)
             {
-                AddIfNotWhitelisted(doc.RootElement);
+                if (row.ValueKind != JsonValueKind.Object)
+                    continue;
+                var pkg = JsonRow.StringField(row, "PackageName");
+                var display = JsonRow.StringField(row, "DisplayName");
+                if (!string.IsNullOrEmpty(pkg) &&
+                    IsTargetPackage(display, blacklist, whitelist))
+                    results.Add((display, pkg));
             }
         }
         catch { }
@@ -5810,24 +5853,7 @@ public static class ScheduledTaskGuard
 
         try
         {
-            var doc = JsonDocument.Parse(output.Trim());
-            var tasks = new List<(string name, string path)>();
-
-            if (doc.RootElement.ValueKind == JsonValueKind.Array)
-            {
-                foreach (var el in doc.RootElement.EnumerateArray())
-                {
-                    var name = el.GetProperty("TaskName").GetString() ?? "";
-                    var path = el.GetProperty("TaskPath").GetString() ?? "";
-                    tasks.Add((name, path));
-                }
-            }
-            else if (doc.RootElement.ValueKind == JsonValueKind.Object)
-            {
-                var name = doc.RootElement.GetProperty("TaskName").GetString() ?? "";
-                var path = doc.RootElement.GetProperty("TaskPath").GetString() ?? "";
-                tasks.Add((name, path));
-            }
+            var tasks = ParseOemTaskRows(output);
 
             var skipped = 0;
             foreach (var (name, path) in tasks)
@@ -5849,6 +5875,30 @@ public static class ScheduledTaskGuard
         {
             GuardLogger.Warn($"Scheduled task scan: {ex.Message}");
         }
+    }
+
+    internal static List<(string Name, string Path)> ParseOemTaskRows(string output)
+    {
+        using var doc = JsonDocument.Parse(output.Trim());
+        var rows = new List<JsonElement>();
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+            rows.AddRange(doc.RootElement.EnumerateArray());
+        else if (doc.RootElement.ValueKind == JsonValueKind.Object)
+            rows.Add(doc.RootElement);
+
+        var tasks = new List<(string, string)>();
+        foreach (var row in rows)
+        {
+            if (row.ValueKind != JsonValueKind.Object)
+                continue;
+            var name = JsonRow.StringField(row, "TaskName");
+            var path = JsonRow.StringField(row, "TaskPath");
+            // A nameless row is not a task identity — Python skips it rather
+            // than deriving a root-looking path and disabling the wrong task.
+            if (!string.IsNullOrEmpty(name))
+                tasks.Add((name, path));
+        }
+        return tasks;
     }
 
     // Microsoft's own data-collection tasks — exact task names, not patterns, so
@@ -7115,7 +7165,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 13;
+        var total = 14;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7658,6 +7708,72 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T13: BackupRegistry content validity — {ex.Message}");
+        }
+
+        // Test 14: PowerShell JSON row guards — malformed scalar/object fields
+        // must not truncate later rows or become coerced strings (py T23/T24 parity)
+        try
+        {
+            var blacklist = new List<string> { "Microsoft.Xbox" };
+            var whitelist = new List<string>();
+            var appxJson = """
+[
+  null,
+  {"PackageFamilyName":123,"Name":"Microsoft.XboxBadFamily","PackageFullName":"bad-family-full","IsFramework":false,"InstallPath":"C:/bad-family"},
+  {"PackageFamilyName":"Microsoft.XboxGamingOverlay_8wekyb3d8bbwe","Name":123,"PackageFullName":123,"IsFramework":"true","InstallPath":{"bad":true}},
+  {"PackageFamilyName":"Microsoft.XboxApp_8wekyb3d8bbwe","Name":"Microsoft.XboxApp","PackageFullName":"xbox-app-full","IsFramework":false,"InstallPath":"C:/xboxapp"}
+]
+""";
+            var appx = AppxManager.ParseBlacklistedPackages(appxJson, blacklist, whitelist);
+
+            var provisionedJson = """
+[
+  null,
+  {"DisplayName":123,"PackageName":"broken-provisioned"},
+  {"DisplayName":"Microsoft.XboxGamingOverlay","PackageName":123},
+  {"DisplayName":"Microsoft.XboxGamingOverlay","PackageName":"xbox-provisioned-full"}
+]
+""";
+            var provisioned = AppxManager.ParseBlacklistedProvisionedPackagePairs(
+                provisionedJson, blacklist, whitelist);
+
+            var taskJson = """
+[
+  null,
+  {"TaskName":123,"TaskPath":"\\OEM\\","State":"Ready"},
+  {"TaskName":"DellPathBad","TaskPath":123,"State":"Ready"},
+  {"TaskName":"DellGood","TaskPath":"\\OEM\\","State":"Ready"}
+]
+""";
+            var tasks = ScheduledTaskGuard.ParseOemTaskRows(taskJson);
+
+            var guardsPassed =
+                appx.Count == 2 &&
+                appx[0].PackageFamilyName == "Microsoft.XboxGamingOverlay_8wekyb3d8bbwe" &&
+                appx[0].DisplayName == "" && appx[0].PackageFullName == "" &&
+                appx[0].InstallPath == null && !appx[0].IsFramework &&
+                appx[1].PackageFullName == "xbox-app-full" &&
+                provisioned.Count == 1 &&
+                provisioned[0].PackageName == "xbox-provisioned-full" &&
+                tasks.Count == 2 &&
+                tasks[0].Name == "DellPathBad" && tasks[0].Path == "" &&
+                tasks[1].Name == "DellGood" && tasks[1].Path == "\\OEM\\";
+
+            if (guardsPassed)
+            {
+                results.Add("[PASS] T14: PowerShell JSON row guards — malformed rows skipped, later rows retained");
+                GuardLogger.Info("[PASS] T14: PowerShell JSON row guards");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T14: PowerShell JSON row guards — appx:{appx.Count} prov:{provisioned.Count} tasks:{tasks.Count}");
+                GuardLogger.Error("[FAIL] T14: PowerShell JSON row guards mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T14: PowerShell JSON row guards — {ex.Message}");
         }
 
         // Summary
