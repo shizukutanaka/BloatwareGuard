@@ -5982,6 +5982,7 @@ def run_self_test() -> int:
             bad_shapes = {
                 "root list": '[]',
                 "root string": '"hello"',
+                "root null": 'null',
                 "Blacklist string": '{"Blacklist": "Microsoft.Xbox"}',
                 "Blacklist null": '{"Blacklist": null}',
                 "Whitelist null": '{"Whitelist": null}',
