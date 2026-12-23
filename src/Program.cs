@@ -430,7 +430,9 @@ public static class ConfigLoader
         }
 
         var json = File.ReadAllText(path);
-        var config = JsonSerializer.Deserialize(json, GuardJsonContext.Default.GuardConfig) ?? CreateDefault();
+        var config = JsonSerializer.Deserialize(json, GuardJsonContext.Default.GuardConfig);
+        if (config == null)
+            throw new JsonException("config root must be a JSON object, got null");
         if (config.Blacklist == null)
             throw new JsonException("config 'Blacklist' must be a JSON array, got null");
         if (config.Whitelist == null)
@@ -7171,7 +7173,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 15;
+        var total = 16;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7840,6 +7842,58 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T15: Config null guards — {ex.Message}");
+        }
+
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(),
+                "bloatwareguard-config-root-null-probe-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var rootNullRejected = false;
+            var validLoads = false;
+            try
+            {
+                var nullPath = Path.Combine(dir, "root-null.json");
+                File.WriteAllText(nullPath, "null");
+                try
+                {
+                    ConfigLoader.Load(nullPath);
+                }
+                catch (JsonException ex) when (ex.Message.Contains("config root must be a JSON object, got null"))
+                {
+                    rootNullRejected = true;
+                }
+
+                var validPath = Path.Combine(dir, "valid.json");
+                File.WriteAllText(validPath,
+                    "{\"Blacklist\":[\"Probe\",\"\"],\"Whitelist\":[\"Safe\"],\"Prevention\":{\"RemoveAppxPackages\":true}}");
+                var valid = ConfigLoader.Load(validPath);
+                validLoads = valid.Blacklist.Count == 1 &&
+                    valid.Blacklist[0] == "Probe" &&
+                    valid.Whitelist.Count == 1 &&
+                    valid.Whitelist[0] == "Safe" &&
+                    valid.Prevention.RemoveAppxPackages;
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+
+            if (rootNullRejected && validLoads)
+            {
+                results.Add("[PASS] T16: Config root null guard — root null rejected, valid config loads");
+                GuardLogger.Info("[PASS] T16: Config root null guard");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T16: Config root null guard — rootNullRejected:{rootNullRejected} valid:{validLoads}");
+                GuardLogger.Error("[FAIL] T16: Config root null guard mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T16: Config root null guard — {ex.Message}");
         }
 
         // Summary
