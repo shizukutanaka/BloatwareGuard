@@ -439,6 +439,9 @@ public static class ConfigLoader
             throw new JsonException("config 'Whitelist' must be a JSON array, got null");
         if (config.Prevention == null)
             throw new JsonException("config 'Prevention' must be a JSON object, got null");
+        if (config.LogFilePath != null && string.IsNullOrWhiteSpace(config.LogFilePath))
+            throw new JsonException("config 'LogFilePath' must be a non-empty JSON string, got blank string");
+        ValidatePreventionBooleans(json);
         // A null/empty Blacklist/Whitelist element is dead weight that would
         // substring-match everything (Contains("")). Non-string JSON scalars
         // already fail loudly in Deserialize; drop the silent ones so the
@@ -446,6 +449,29 @@ public static class ConfigLoader
         config.Blacklist?.RemoveAll(string.IsNullOrWhiteSpace);
         config.Whitelist?.RemoveAll(string.IsNullOrWhiteSpace);
         return config;
+    }
+
+    private static void ValidatePreventionBooleans(string json)
+    {
+        using var doc = JsonDocument.Parse(json, new JsonDocumentOptions
+        {
+            CommentHandling = JsonCommentHandling.Skip,
+        });
+        if (doc.RootElement.ValueKind != JsonValueKind.Object)
+            return;
+        foreach (var prop in doc.RootElement.EnumerateObject())
+        {
+            if (!prop.Name.Equals("Prevention", StringComparison.OrdinalIgnoreCase) ||
+                prop.Value.ValueKind != JsonValueKind.Object)
+                continue;
+            foreach (var entry in prop.Value.EnumerateObject())
+            {
+                if (entry.Value.ValueKind != JsonValueKind.True &&
+                    entry.Value.ValueKind != JsonValueKind.False)
+                    throw new JsonException(
+                        $"config 'Prevention.{entry.Name}' must be a JSON boolean, got {entry.Value.ValueKind}");
+            }
+        }
     }
 
     /// <summary>Write `text` to `path` via a same-dir temp file + replace — a
@@ -7173,7 +7199,7 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
     private static int RunSelfTest(GuardConfig config)
     {
         var passed = 0;
-        var total = 16;
+        var total = 18;
         var results = new List<string>();
 
         GuardLogger.Info("=== BloatwareGuard v1.61.3 — Self-Test Mode === [no admin required]");
@@ -7894,6 +7920,129 @@ Without arguments: runs in console mode (interactive) or as Windows Service.
         catch (Exception ex)
         {
             results.Add($"[FAIL] T16: Config root null guard — {ex.Message}");
+        }
+
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(),
+                "bloatwareguard-config-logpath-blank-probe-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var rejected = new List<string>();
+            var validLoads = false;
+            try
+            {
+                foreach (var (label, body) in new (string Label, string Body)[]
+                {
+                    ("empty", "{\"LogFilePath\": \"\"}"),
+                    ("spaces", "{\"LogFilePath\": \"   \"}"),
+                    ("tabs-crlf", "{\"LogFilePath\": \"\\t\\r\\n\"}"),
+                    ("ideographic-space", "{\"LogFilePath\": \"\\u3000\"}"),
+                })
+                {
+                    var path = Path.Combine(dir, label + ".json");
+                    File.WriteAllText(path, body);
+                    try
+                    {
+                        ConfigLoader.Load(path);
+                    }
+                    catch (JsonException ex) when (ex.Message.Contains("'LogFilePath'"))
+                    {
+                        rejected.Add(label);
+                    }
+                }
+
+                var validPath = Path.Combine(dir, "valid.json");
+                File.WriteAllText(validPath,
+                    "{\"LogFilePath\":\"x\\\\guard.log\",\"BackupDirectory\":\"\"}");
+                var valid = ConfigLoader.Load(validPath);
+
+                var omittedPath = Path.Combine(dir, "omitted.json");
+                File.WriteAllText(omittedPath, "{}");
+                var omitted = ConfigLoader.Load(omittedPath);
+
+                validLoads = valid.LogFilePath == "x\\guard.log" &&
+                    valid.BackupDirectory == "" &&
+                    omitted.LogFilePath == null;
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+
+            if (rejected.Count == 4 && validLoads)
+            {
+                results.Add("[PASS] T17: Config LogFilePath blank guard — empty/whitespace rejected, valid/omitted accepted");
+                GuardLogger.Info("[PASS] T17: Config LogFilePath blank guard");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T17: Config LogFilePath blank guard — rejected:[{string.Join(",", rejected)}] valid:{validLoads}");
+                GuardLogger.Error("[FAIL] T17: Config LogFilePath blank guard mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T17: Config LogFilePath blank guard — {ex.Message}");
+        }
+
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(),
+                "bloatwareguard-config-prevention-bool-probe-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(dir);
+            var rejected = new List<string>();
+            var validLoads = false;
+            try
+            {
+                foreach (var (label, body) in new (string Label, string Body)[]
+                {
+                    ("unknown-str", "{\"Prevention\": {\"UnknownLayer\": \"false\"}}"),
+                    ("unknown-int", "{\"Prevention\": {\"UnknownLayer\": 0}}"),
+                    ("unknown-null", "{\"Prevention\": {\"UnknownLayer\": null}}"),
+                    ("unknown-array", "{\"Prevention\": {\"UnknownLayer\": []}}"),
+                    ("unknown-object", "{\"Prevention\": {\"UnknownLayer\": {}}}"),
+                })
+                {
+                    var path = Path.Combine(dir, label + ".json");
+                    File.WriteAllText(path, body);
+                    try
+                    {
+                        ConfigLoader.Load(path);
+                    }
+                    catch (JsonException ex) when (ex.Message.Contains("'Prevention.UnknownLayer'"))
+                    {
+                        rejected.Add(label);
+                    }
+                }
+
+                var validPath = Path.Combine(dir, "valid.json");
+                File.WriteAllText(validPath,
+                    "{\"Prevention\":{\"RemoveAppxPackages\":false,\"UnknownLayer\":true}}");
+                var valid = ConfigLoader.Load(validPath);
+                validLoads = !valid.Prevention.RemoveAppxPackages &&
+                    valid.Prevention.RemoveProvisionedPackages;
+            }
+            finally
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+
+            if (rejected.Count == 5 && validLoads)
+            {
+                results.Add("[PASS] T18: Config Prevention boolean value guard — non-boolean unknown keys rejected, booleans accepted");
+                GuardLogger.Info("[PASS] T18: Config Prevention boolean value guard");
+                passed++;
+            }
+            else
+            {
+                results.Add($"[FAIL] T18: Config Prevention boolean value guard — rejected:[{string.Join(",", rejected)}] valid:{validLoads}");
+                GuardLogger.Error("[FAIL] T18: Config Prevention boolean value guard mismatch");
+            }
+        }
+        catch (Exception ex)
+        {
+            results.Add($"[FAIL] T18: Config Prevention boolean value guard — {ex.Message}");
         }
 
         // Summary
